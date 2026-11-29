@@ -61,7 +61,7 @@ class NativeRamBlock : public IOBlockStorageDevice {
   persist::Overlay overlay;
   uint8_t *overlayBits = nullptr, *stage = nullptr;   // stage: kStagePages pages, one write or read run
   static constexpr uint32_t kStagePages = 32;
-  bool storeAttached = false;
+  bool storeAttached = false, storeRefused = false;
   // Direct mode (the store is open read-write): changed pages live in the store window only, never in RAM; reads of them go to the
   // window. A failed store write stops all further writes (a page the system was told is written must be on the medium).
   bool direct = false, directFailed = false;
@@ -74,17 +74,28 @@ class NativeRamBlock : public IOBlockStorageDevice {
 public:
   // Called once, before the Data volume is mounted (native_ram_block_volume_seed): open the store window, put the pages that
   // earlier boots changed back into the sparse disk, and from then on write changed pages through. The seed identity
-  // (seedHash) is not affected. Any refusal or error leaves the disk volatile, exactly as without persistence.
+  // (seedHash) is not affected. Returns false when a persistence mode was requested and could not be honoured; the caller
+  // must then leave the Data volume unpublished so the failure can never be mistaken for a volatile but usable disk.
   // sheng-data-reset=1 or 2 starts the overlay over (the old pages are dropped, not applied); 2 also asks for Setup (BootWatchdogPolicy.c).
   static bool discardRequested() { uint32_t v = 0; return PE_parse_boot_argn("sheng-data-reset", &v, sizeof v) && (v == 1 || v == 2); }
-  void attachStore() {
-    if (!gate) return;
+  bool attachStore() {
+    if (!gate) return false;
     IOLockLock(gate);
-    if (storeAttached) { IOLockUnlock(gate); return; }
+    if (storeAttached) { bool ok = !storeRefused; IOLockUnlock(gate); return ok; }
     storeAttached = true;
     unsigned mode = &native_ufs_store_mode ? native_ufs_store_mode() : 0;
-    if (mode && (sparse.pages || isBig) && &native_ufs_store_open && &native_ufs_store_read && &native_ufs_store_write &&
-        &native_ufs_store_sync && &native_ufs_store_gpt_check) {
+    bool ok = true, hasSeed = (sparse.pages || isBig);
+    bool hasDriver = &native_ufs_store_open && &native_ufs_store_read && &native_ufs_store_write &&
+        &native_ufs_store_sync && &native_ufs_store_gpt_check;
+    bool storeOpened = false, restored = true;
+    persist::Open result = persist::Open::Failed;
+    if (mode && !hasSeed) {
+      native_data_persist_state = 4;
+      IOLog("NativeRamBlock: persistent store refused: no Data seed\n");
+    } else if (mode && !hasDriver) {
+      native_data_persist_state = 4;
+      IOLog("NativeRamBlock: persistent store refused: no store driver\n");
+    } else if (mode) {
       uint64_t pages = (isBig ? big.bytes : sparse.bytes) / 4096, first = 0;
       const char *why = "";
       native_data_persist_pages = pages;
@@ -93,13 +104,14 @@ public:
         native_data_persist_state = 4;
         IOLog("NativeRamBlock: persistent store refused: %s\n", why);
       } else {
+        storeOpened = true;
         native_data_persist_first_lba = first;
         uint64_t bb = persist::recordBlocks(pages);
         overlayBits = static_cast<uint8_t *>(IOMallocZero(bb * persist::kBlock));
         stage = static_cast<uint8_t *>(IOMallocZero(kStagePages * persist::kBlock));
         StoreOps ops;
-        persist::Open result = overlayBits && stage ? overlay.open(ops, pages, seedHash, mode == 1, overlayBits, discardRequested())
-                                                          : persist::Open::Failed;
+        result = overlayBits && stage ? overlay.open(ops, pages, seedHash, mode == 1, overlayBits, discardRequested())
+                                                    : persist::Open::Failed;
         native_data_persist_header = static_cast<uint32_t>(overlay.header);
         if (result == persist::Open::Failed) {
           native_data_persist_state = 4;
@@ -108,8 +120,8 @@ public:
           native_data_persist_state = 1;
         } else if (result == persist::Open::Fresh) {
           native_data_persist_state = 3;
-          direct = mode == 2;
-        } else if (mode == 2) {
+          direct = (mode == 2 || mode == 3);
+        } else if (mode == 2 || mode == 3) {
           // Resumed read-write: nothing is copied into RAM. The window answers for every page whose bit is set.
           direct = true;
           native_data_persist_state = 2;
@@ -133,17 +145,21 @@ public:
             native_data_persist_state = mode == 1 ? 6 : 2;
             native_ram_block_resident_bytes = sparse.resident;
           } else {
-            // A partly restored disk would be worse than a volatile one, but the pages already copied are consistent
-            // overlay content; stop writing back and let the system decide what it can mount.
+            // A partly restored disk would be worse than a volatile one: the loader may already have copied pages, so the
+            // volume is not published at all.
             native_data_persist_state = 4;
             overlay.active = false;
+            restored = false;
           }
         }
         native_data_persist_present = overlay.present;
         native_data_persist_gpt_after = native_ufs_store_gpt_check();
       }
     }
+    if (mode) ok = persist::attachPublishes({mode, hasSeed, hasDriver, storeOpened, restored, result});
+    storeRefused = !ok;
     IOLockUnlock(gate);
+    return ok;
   }
 
   bool available() const { return online && (memory || sparse.pages || isBig) && capacity; }
@@ -403,7 +419,7 @@ static int selectVolumeSeed(const char *uuid, dev_t *device, char *path, size_t 
     for (IOService *provider = media; provider && depth++ < 64; provider = provider->getProvider()) {
       NativeRamBlock *ram = OSDynamicCast(NativeRamBlock, provider);
       if (!ram) continue;
-      ram->attachStore();
+      if (!ram->attachStore()) continue;
       if (!ram->seedInfo(&base,&bytes,hash)) continue;
       candidate = static_cast<dev_t>(makedev(mjr->unsigned32BitValue(), mnr->unsigned32BitValue()));
       snprintf(candidatePath, sizeof(candidatePath), "/dev/%s", name->getCStringNoCopy());

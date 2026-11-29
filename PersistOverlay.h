@@ -102,6 +102,22 @@ inline void encodeRecord (uint8_t *r, uint32_t sequence, uint32_t epoch, uint32_
 
 enum class Open { Resumed, Fresh, Blank, Failed };
 
+// Whether a requested persistence mode may publish the Data volume. Mode 0 is off. A nonzero mode that
+// could not open its store, restores only part of its window, or finds no header when it needs one must
+// leave Data unpublished: a refused attach must never look like a volatile but usable disk.
+struct AttachFacts {
+  unsigned mode;
+  bool hasSeed, hasDriver, storeOpened, restored;
+  Open overlay;
+};
+inline bool attachPublishes (const AttachFacts &f)
+{
+  if (!f.mode) return true;
+  if (!f.hasSeed || !f.hasDriver || !f.storeOpened || !f.restored) return false;
+  if (f.overlay == Open::Blank) return f.mode == 1;
+  return f.overlay == Open::Fresh || f.overlay == Open::Resumed;
+}
+
 struct Overlay {
   uint64_t pages = 0, generation = 0, present = 0;
   uint8_t *records = nullptr;      // recordBlocks(pages) * kBlock bytes, owned by the caller
@@ -137,7 +153,7 @@ struct Overlay {
   template <class Ops> Open open (Ops &ops, uint64_t pageCount, const uint8_t seed[32], bool ro, uint8_t *recordBuffer, bool discard = false)
   {
     pages = pageCount; records = recordBuffer; readOnly = ro; present = 0; active = false; generation = 0;
-    uint8_t block[kBlock];
+    uint8_t *block = records;  // one record block of scratch; reloaded below
     uint32_t epoch = 0;
     if (!pages || !records || !ops.read (0, 1, block)) return Open::Failed;
     header = checkHeader (block, pages, seed, &epoch);
@@ -153,7 +169,7 @@ struct Overlay {
     // Clear any old record blocks. A blank window reads as zeros and needs
     // no writes; a damaged/foreign header is refused by the board policy
     // before this point.
-    uint8_t zero[kBlock] = {};
+    static const uint8_t zero[kBlock] = {};
     for (uint64_t b = 0; b < recordBlocks (pages); ++b) {
       uint8_t *slot = records + b * kBlock;
       if (!ops.read (1 + b, 1, slot)) return Open::Failed;
@@ -222,11 +238,10 @@ struct Overlay {
         uint64_t ri = recordIndex (pages, i, firstCopy + c);
         uint64_t rb = (ri * kRecordBytes) / kBlock;
         uint32_t off = uint32_t ((ri * kRecordBytes) % kBlock);
-        uint8_t recordBlock[kBlock];
+        uint8_t *recordBlock = records + rb * kBlock;
         if (!ops.read (1 + rb, 1, recordBlock)) return false;
         encodeRecord (recordBlock + off, newSequence, uint32_t (generation), newSlot);
         if (!ops.write (1 + rb, 1, recordBlock)) return false;
-        memcpy (records + ri * kRecordBytes, recordBlock + off, kRecordBytes);
       }
       if (!had) ++present;
     }
