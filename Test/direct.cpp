@@ -33,7 +33,7 @@ int main() {
   for (uint64_t i = 0; i < pages; ++i) if (seedPages[i]) memcpy(&seedCopy[i * 4096], seedPages[i], 4096);
   uint8_t digest[32] = {9};
   Medium m(windowBlocks(pages));
-  std::vector<uint8_t> bits(bitmapBlocks(pages) * kBlock), stage(8 * kBlock);
+  std::vector<uint8_t> bits(recordBlocks(pages) * kBlock), stage(8 * kBlock);
   Overlay ov; assert(ov.open(m, pages, digest, false, bits.data()) == Open::Fresh);
   bool storeError = false;
   std::vector<uint8_t> io(300 * 1024);

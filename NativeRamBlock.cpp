@@ -94,7 +94,7 @@ public:
         IOLog("NativeRamBlock: persistent store refused: %s\n", why);
       } else {
         native_data_persist_first_lba = first;
-        uint64_t bb = persist::bitmapBlocks(pages);
+        uint64_t bb = persist::recordBlocks(pages);
         overlayBits = static_cast<uint8_t *>(IOMallocZero(bb * persist::kBlock));
         stage = static_cast<uint8_t *>(IOMallocZero(kStagePages * persist::kBlock));
         StoreOps ops;
@@ -348,7 +348,7 @@ void NativeRamBlock::stop(IOService *provider)
 
 void NativeRamBlock::free()
 {
-  if (overlayBits) { IOFree(overlayBits, persist::bitmapBlocks(sparse.bytes / 4096) * persist::kBlock); overlayBits = nullptr; }
+  if (overlayBits) { IOFree(overlayBits, persist::recordBlocks(sparse.bytes / 4096) * persist::kBlock); overlayBits = nullptr; }
   if (stage) { IOFree(stage, kStagePages * persist::kBlock); stage = nullptr; }
   if (isBig) {
     for (uint64_t k = 0; k < big.count; ++k) IOFree(big.page[k], 4096);

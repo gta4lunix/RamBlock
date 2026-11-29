@@ -28,7 +28,7 @@ static uint64_t directDiskIO(const Seed &seed, persist::Overlay &ov, Store &stor
       if (ov.has(index)) {
         uint32_t n = 1;
         while (n < stagePages && index + n <= lastIndex && ov.has(index + n)) ++n;
-        if (!store.read(persist::pageBlock(ov.pages, index), n, stage)) { *storeError = true; break; }
+        if (!ov.readRun(store, index, n, stage)) { *storeError = true; break; }
         uint64_t avail = (uint64_t) n * 4096 - skip;
         if (avail > length - done) avail = length - done;
         uint64_t got = buf.copy(done, stage + skip, avail);
@@ -55,7 +55,7 @@ static uint64_t directDiskIO(const Seed &seed, persist::Overlay &ov, Store &stor
     uint64_t n = 4096 - skip;                           // part of a page: read, merge, write back
     if (n > length - done) n = length - done;
     if (ov.has(index)) {
-      if (!store.read(persist::pageBlock(ov.pages, index), 1, stage)) { *storeError = true; break; }
+      if (!ov.readRun(store, index, 1, stage)) { *storeError = true; break; }
     } else {
       const uint8_t *page = seed.find(index);
       memcpy(stage, page ? page : zero, 4096);

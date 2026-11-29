@@ -3,25 +3,30 @@
 // Persistent overlay over a seeded sparse disk. The seed (the packed RAM disk the loader provides) stays the immutable base; the
 // pages a running system changes are stored in a window of 4096-byte blocks on some other medium and put back on the next boot.
 //
-// Window layout (block = 4096 bytes, all integers little endian):
-//   block 0                 header: "SHNGDATA", version 1, header bytes 64, page count, SHA-256 of the seed, generation (32 bit), crc32
-//   blocks 1 .. B           presence bitmap, one bit per page of the disk, B = ceil(pages / 32768)
-//   blocks B+1 .. B+pages   page i at B+1+i, valid only when its bit is set
-// Ops write through: write() returns only when the blocks are on the medium (the UFS store uses WRITE(10) with FUA). A run of pages
-// is written first and the bitmap blocks that gained a bit after it, both before the caller's write completes, so a bit never
-// promises a page that did not reach the medium, and a page the system was told is written is never lost to a crash. An
-// overwrite of a page whose bit is set changes only that page.
-// A header whose page count or seed digest differs from the current seed is stale and is replaced (the overlay starts empty): an
-// overlay is only ever applied on top of the exact seed it was made against.
+// Version 2 is double-buffered for power-loss safety:
 //
-// Ops: bool read(uint64_t block, uint32_t count, void *dst); bool write(uint64_t block, uint32_t count, const void *src);
-//      bool sync();   (blocks are relative to the window; sync is only used while the header is made)
+//   block 0                    header: "SHNGDATA", version 2, header bytes 64, page count, SHA-256 of the seed, epoch, crc32
+//   blocks 1 .. R              commit records, two 16-byte records per page (magic, sequence, epoch, slot, crc32)
+//   blocks R+1 .. R+2*pages    two 4096-byte page slots per page
+//
+// A page write goes to the slot not named by the page's current record, then the new record is written to the record slot that
+// does not hold the current record. A torn page write therefore leaves the old record valid, and a torn record block can only
+// invalidate records whose other copy is in a different block; every page has at least one intact record and rolls back at most
+// one generation. A page with no valid record is absent from the overlay. Discard bumps the header epoch; records from older
+// epochs are ignored.
+//
+// Blocks are relative to the window and all integers are little endian. Ops: bool read(uint64_t block, uint32_t count, void *dst);
+// bool write(uint64_t block, uint32_t count, const void *src); bool sync().
 #include <stdint.h>
 #include <string.h>
 
 namespace persist {
 constexpr uint32_t kBlock = 4096;
 constexpr uint32_t kHeaderBytes = 64;
+constexpr uint32_t kRecordBytes = 16;
+constexpr uint32_t kRecordsPerBlock = kBlock / kRecordBytes;
+constexpr uint8_t kRecordMagic0 = 0x53;
+constexpr uint8_t kRecordMagic1 = 0x32;
 
 inline uint32_t crc32 (const uint8_t *data, size_t bytes)
 {
@@ -37,106 +42,185 @@ inline void put64 (uint8_t *p, uint64_t v) { for (int i = 0; i < 8; ++i) p[i] = 
 inline uint32_t get32 (const uint8_t *p) { uint32_t v = 0; for (int i = 3; i >= 0; --i) v = (v << 8) | p[i]; return v; }
 inline uint64_t get64 (const uint8_t *p) { uint64_t v = 0; for (int i = 7; i >= 0; --i) v = (v << 8) | p[i]; return v; }
 
-inline uint64_t bitmapBlocks (uint64_t pages) { return (pages + 8ULL * kBlock - 1) / (8ULL * kBlock); }
-inline uint64_t windowBlocks (uint64_t pages) { return 1 + bitmapBlocks (pages) + pages; }
-inline uint64_t pageBlock (uint64_t pages, uint64_t index) { return 1 + bitmapBlocks (pages) + index; }
+// The two records for a page live in different halves of the record area, so a
+// torn record block can invalidate at most one copy of any page.
+inline uint64_t recordAreaBlocks (uint64_t pages) { return (pages * kRecordBytes + kBlock - 1) / kBlock; }
+inline uint64_t recordBlocks (uint64_t pages) { return 2 * recordAreaBlocks (pages); }
+inline uint64_t recordIndex (uint64_t pages, uint64_t index, uint32_t copy)
+{
+  return (uint64_t) (copy & 1U) * recordAreaBlocks (pages) * kRecordsPerBlock + index;
+}
+inline uint64_t windowBlocks (uint64_t pages) { return 1 + recordBlocks (pages) + 2 * pages; }
+inline uint64_t pageBlock (uint64_t pages, uint64_t index, uint32_t slot)
+{
+  return 1 + recordBlocks (pages) + 2 * index + (slot & 1U);
+}
 
-inline void encodeHeader (uint8_t block[kBlock], uint64_t pages, const uint8_t seed[32], uint64_t generation)
+inline void encodeHeader (uint8_t block[kBlock], uint64_t pages, const uint8_t seed[32], uint32_t epoch)
 {
   memset (block, 0, kBlock);
   memcpy (block, "SHNGDATA", 8);
-  put32 (block + 8, 1);
+  put32 (block + 8, 2);
   put32 (block + 12, kHeaderBytes);
   put64 (block + 16, pages);
   memcpy (block + 24, seed, 32);
-  put32 (block + 56, uint32_t (generation));
-  // The CRC covers the first 60 bytes (the generation included); bytes 60..63 hold it.
+  put32 (block + 56, epoch);
   put32 (block + 60, crc32 (block, 60));
 }
+
 // 0 valid and for this seed; 1 blank or foreign (no magic); 2 damaged (CRC, version, size); 3 valid but for another seed/size.
-inline int checkHeader (const uint8_t block[kBlock], uint64_t pages, const uint8_t seed[32], uint64_t *generation)
+inline int checkHeader (const uint8_t block[kBlock], uint64_t pages, const uint8_t seed[32], uint32_t *epoch)
 {
   if (memcmp (block, "SHNGDATA", 8)) return 1;
-  if (get32 (block + 8) != 1 || get32 (block + 12) != kHeaderBytes || get32 (block + 60) != crc32 (block, 60)) return 2;
-  if (generation) *generation = get32 (block + 56);
+  if (get32 (block + 8) != 2 || get32 (block + 12) != kHeaderBytes || get32 (block + 60) != crc32 (block, 60)) return 2;
+  if (epoch) *epoch = get32 (block + 56);
   if (get64 (block + 16) != pages || memcmp (block + 24, seed, 32)) return 3;
   return 0;
+}
+
+inline bool recordValid (const uint8_t *r, uint32_t epoch, uint32_t *sequence, uint32_t *slot)
+{
+  if (r[0] != kRecordMagic0 || r[1] != kRecordMagic1) return false;
+  if (get32 (r + 12) != crc32 (r, 12)) return false;
+  if (get32 (r + 6) != epoch) return false;
+  if (sequence) *sequence = get32 (r + 2);
+  if (slot) *slot = r[10] & 1U;
+  return true;
+}
+
+inline void encodeRecord (uint8_t *r, uint32_t sequence, uint32_t epoch, uint32_t slot)
+{
+  memset (r, 0, kRecordBytes);
+  r[0] = kRecordMagic0;
+  r[1] = kRecordMagic1;
+  put32 (r + 2, sequence);
+  put32 (r + 6, epoch);
+  r[10] = uint8_t (slot & 1U);
+  r[11] = 1;
+  put32 (r + 12, crc32 (r, 12));
 }
 
 enum class Open { Resumed, Fresh, Blank, Failed };
 
 struct Overlay {
   uint64_t pages = 0, generation = 0, present = 0;
-  uint8_t *bitmap = nullptr;       // bitmapBlocks(pages) * kBlock bytes, owned by the caller
+  uint8_t *records = nullptr;      // recordBlocks(pages) * kBlock bytes, owned by the caller
   bool readOnly = true, active = false;
   int header = -1;                 // checkHeader result at open
 
-  bool has (uint64_t i) const { return bitmap[i >> 3] >> (i & 7) & 1; }
-
-  // `readOnly`: never write; a stale or blank window is reported (Blank) and left alone. Otherwise it is initialised: bitmap
-  // first, header last, so a tear leaves no valid header.
-  template <class Ops> Open open (Ops &ops, uint64_t pageCount, const uint8_t seed[32], bool ro, uint8_t *bits, bool discard = false)
+  // The current valid record for page `index`, its sequence, slot and record index.
+  bool find (uint64_t index, uint32_t *sequence, uint32_t *slot, uint64_t *which) const
   {
-    pages = pageCount; bitmap = bits; readOnly = ro; present = 0; active = false;
-    uint64_t bb = bitmapBlocks (pages);
+    if (!records || index >= pages) return false;
+    bool found = false;
+    uint32_t best = 0, bestSlot = 0;
+    uint64_t bestWhich = 0;
+    for (uint32_t copy = 0; copy < 2; ++copy) {
+      uint64_t ri = recordIndex (pages, index, copy);
+      uint32_t seq = 0, sl = 0;
+      if (recordValid (records + ri * kRecordBytes, uint32_t (generation), &seq, &sl)) {
+        if (!found || seq > best) { best = seq; bestSlot = sl; bestWhich = ri; found = true; }
+      }
+    }
+    if (found) {
+      if (sequence) *sequence = best;
+      if (slot) *slot = bestSlot;
+      if (which) *which = bestWhich;
+    }
+    return found;
+  }
+
+  bool has (uint64_t i) const { return find (i, nullptr, nullptr, nullptr); }
+
+  // `readOnly`: never write; a stale or blank window is reported (Blank) and left alone. Otherwise it is initialised: the record
+  // area is zeroed first and the header last, so a tear leaves no valid header.
+  template <class Ops> Open open (Ops &ops, uint64_t pageCount, const uint8_t seed[32], bool ro, uint8_t *recordBuffer, bool discard = false)
+  {
+    pages = pageCount; records = recordBuffer; readOnly = ro; present = 0; active = false; generation = 0;
     uint8_t block[kBlock];
-    if (!pages || !ops.read (0, 1, block)) return Open::Failed;
-    header = checkHeader (block, pages, seed, &generation);
-    if (header == 0 && discard && !ro) header = 3;   // the caller asked to start over: handled like a stale overlay
+    uint32_t epoch = 0;
+    if (!pages || !records || !ops.read (0, 1, block)) return Open::Failed;
+    header = checkHeader (block, pages, seed, &epoch);
+    generation = epoch;
+    if (header == 0 && discard && !ro) header = 3;
     if (header == 0) {
-      for (uint64_t b = 0; b < bb; ++b) if (!ops.read (1 + b, 1, bitmap + b * kBlock)) return Open::Failed;
-      // Bits past the last page must be clear, or the loader would read blocks outside the window.
-      for (uint64_t i = pages; i < bb * 8ULL * kBlock; ++i) if (has (i)) return Open::Failed;
-      for (uint64_t i = 0; i < pages; ++i) present += has (i);
+      for (uint64_t b = 0; b < recordBlocks (pages); ++b) if (!ops.read (1 + b, 1, records + b * kBlock)) return Open::Failed;
+      for (uint64_t i = 0; i < pages; ++i) if (has (i)) ++present;
       active = true;
       return Open::Resumed;
     }
-    memset (bitmap, 0, bb * kBlock);
     if (ro) return Open::Blank;
+    memset (records, 0, recordBlocks (pages) * kBlock);
     uint8_t zero[kBlock] = {};
-    for (uint64_t b = 0; b < bb; ++b) if (!ops.write (1 + b, 1, zero)) return Open::Failed;
+    for (uint64_t b = 0; b < recordBlocks (pages); ++b) if (!ops.write (1 + b, 1, zero)) return Open::Failed;
     if (!ops.sync ()) return Open::Failed;
     generation = (header == 3 || header == 2) ? generation + 1 : 1;
-    encodeHeader (block, pages, seed, generation);
+    encodeHeader (block, pages, seed, uint32_t (generation));
     if (!ops.write (0, 1, block) || !ops.sync ()) return Open::Failed;
     active = true;
     return Open::Fresh;
   }
 
-  // Calls load(index, page) for every present page, in order, reading runs of up to maxRun consecutive present pages with one
-  // read into scratch (maxRun * kBlock bytes). Stops at the first failure.
-  template <class Ops, class Load> bool forEachPresent (Ops &ops, Load &load, uint8_t *scratch, uint32_t maxRun)
+  // Reads `count` consecutive present pages into `data` (count * kBlock bytes). Returns false if any page is absent or the
+  // medium refuses; a caller that checked has() for the whole range can use this instead of raw pageBlock arithmetic.
+  template <class Ops> bool readRun (Ops &ops, uint64_t index, uint32_t count, void *data)
   {
-    if (!maxRun) return false;
-    for (uint64_t i = 0; i < pages;) {
-      if (!has (i)) { ++i; continue; }
-      uint32_t n = 1;
-      while (n < maxRun && i + n < pages && has (i + n)) ++n;
-      if (!ops.read (pageBlock (pages, i), n, scratch)) return false;
-      for (uint32_t k = 0; k < n; ++k) if (!load (i + k, scratch + (uint64_t) k * kBlock)) return false;
-      i += n;
+    if (!active || !count || index >= pages || count > pages - index) return false;
+    uint8_t *bytes = static_cast<uint8_t *> (data);
+    for (uint64_t i = index; i < index + count; ++i) {
+      uint32_t slot = 0;
+      if (!find (i, nullptr, &slot, nullptr)) return false;
+      if (!ops.read (pageBlock (pages, i, slot), 1, bytes + (i - index) * kBlock)) return false;
     }
     return true;
   }
 
-  // Writes `count` consecutive pages starting at `index` (count * kBlock bytes at data), then the bitmap blocks that gained a bit.
-  // On false the run may be partly on the medium but no bit names a page that is not; the caller must stop using the overlay.
+  // Calls load(index, page) for every present page, in order, reading the page's selected slot. `scratch` must hold one page.
+  template <class Ops, class Load> bool forEachPresent (Ops &ops, Load &load, uint8_t *scratch, uint32_t maxRun)
+  {
+    if (!maxRun || !scratch) return false;
+    for (uint64_t i = 0; i < pages; ++i) {
+      uint32_t slot = 0;
+      if (!find (i, nullptr, &slot, nullptr)) continue;
+      if (!ops.read (pageBlock (pages, i, slot), 1, scratch)) return false;
+      if (!load (i, scratch)) return false;
+    }
+    return true;
+  }
+
+  // Writes `count` consecutive pages starting at `index` (count * kBlock bytes at data). Each page goes to the alternate slot,
+  // then its record is committed. On false the run may be partly on the medium, but no record names a torn page; the caller must
+  // stop using the overlay.
   template <class Ops> bool writeRun (Ops &ops, uint64_t index, uint32_t count, const void *data)
   {
     if (readOnly || !active || !count || index >= pages || count > pages - index) return false;
-    if (!ops.write (pageBlock (pages, index), count, data)) return false;
-    uint64_t firstBlock = ~0ULL, lastBlock = 0;
+    const uint8_t *bytes = static_cast<const uint8_t *>(data);
     for (uint64_t i = index; i < index + count; ++i) {
-      if (has (i)) continue;
-      uint64_t b = i / (8ULL * kBlock);
-      if (firstBlock == ~0ULL) firstBlock = b;
-      lastBlock = b;
+      uint32_t sequence = 0, slot = 0;
+      uint64_t which = 0;
+      bool had = find (i, &sequence, &slot, &which);
+      uint32_t newSlot = had ? (slot ^ 1U) : 0U;
+      uint32_t newSequence = had ? sequence + 1U : 1U;
+      if (!ops.write (pageBlock (pages, i, newSlot), 1, bytes + (i - index) * kBlock)) return false;
+      uint64_t areaRecords = recordAreaBlocks (pages) * kRecordsPerBlock;
+      uint32_t otherCopy = (had && which >= areaRecords) ? 0U : 1U;
+      // A new page gets both record copies, so a later torn block can only
+      // invalidate one of them. An existing page keeps its current copy and
+      // updates the other.
+      uint32_t firstCopy = had ? otherCopy : 0U;
+      uint32_t copies = had ? 1U : 2U;
+      for (uint32_t c = 0; c < copies; ++c) {
+        uint64_t ri = recordIndex (pages, i, firstCopy + c);
+        uint64_t rb = (ri * kRecordBytes) / kBlock;
+        uint32_t off = uint32_t ((ri * kRecordBytes) % kBlock);
+        uint8_t recordBlock[kBlock];
+        if (!ops.read (1 + rb, 1, recordBlock)) return false;
+        encodeRecord (recordBlock + off, newSequence, uint32_t (generation), newSlot);
+        if (!ops.write (1 + rb, 1, recordBlock)) return false;
+        memcpy (records + ri * kRecordBytes, recordBlock + off, kRecordBytes);
+      }
+      if (!had) ++present;
     }
-    // Set the bits only after the pages are durable; the bitmap blocks follow before this call returns.
-    for (uint64_t i = index; i < index + count; ++i)
-      if (!has (i)) { bitmap[i >> 3] |= uint8_t (1 << (i & 7)); ++present; }
-    if (firstBlock == ~0ULL) return true;
-    for (uint64_t b = firstBlock; b <= lastBlock; ++b) if (!ops.write (1 + b, 1, bitmap + b * kBlock)) return false;
     return true;
   }
   template <class Ops> bool writePage (Ops &ops, uint64_t index, const void *page) { return writeRun (ops, index, 1, page); }
