@@ -150,9 +150,18 @@ struct Overlay {
       return Open::Resumed;
     }
     if (ro) return Open::Blank;
-    memset (records, 0, recordBlocks (pages) * kBlock);
+    // Clear any old record blocks. A blank window reads as zeros and needs
+    // no writes; a damaged/foreign header is refused by the board policy
+    // before this point.
     uint8_t zero[kBlock] = {};
-    for (uint64_t b = 0; b < recordBlocks (pages); ++b) if (!ops.write (1 + b, 1, zero)) return Open::Failed;
+    for (uint64_t b = 0; b < recordBlocks (pages); ++b) {
+      uint8_t *slot = records + b * kBlock;
+      if (!ops.read (1 + b, 1, slot)) return Open::Failed;
+      if (memcmp (slot, zero, kBlock)) {
+        memset (slot, 0, kBlock);
+        if (!ops.write (1 + b, 1, slot)) return Open::Failed;
+      }
+    }
     if (!ops.sync ()) return Open::Failed;
     generation = (header == 3 || header == 2) ? generation + 1 : 1;
     encodeHeader (block, pages, seed, uint32_t (generation));
