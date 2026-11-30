@@ -38,6 +38,8 @@ int native_ufs_store_read(uint64_t, uint32_t, void *) __attribute__((weak_import
 int native_ufs_store_write(uint64_t, uint32_t, const void *) __attribute__((weak_import));
 int native_ufs_store_sync(void) __attribute__((weak_import));
 unsigned native_ufs_store_gpt_check(void) __attribute__((weak_import));
+extern volatile uint32_t gta4l_store_cut_mode __attribute__((weak_import));
+extern "C" void panic(const char *, ...) __attribute__((noreturn));
 // Diagnostics. state: 0 off, 1 blank (read-only probe), 2 resumed, 3 fresh, 4 refused/failed, 5 degraded after an I/O error,
 // 6 resumed read-only (probe). header: persist::checkHeader result.
 volatile uint32_t native_data_persist_state = 0, native_data_persist_header = 9, native_data_persist_gpt = 0xff, native_data_persist_gpt_after = 0xff;
@@ -67,7 +69,19 @@ class NativeRamBlock : public IOBlockStorageDevice {
   bool direct = false, directFailed = false;
   struct StoreOps {
     bool read(uint64_t b, uint32_t n, void *d) { __atomic_fetch_add(&native_data_persist_loaded, n, __ATOMIC_RELAXED); return native_ufs_store_read(b, n, d); }
-    bool write(uint64_t b, uint32_t n, const void *s) { return native_ufs_store_write(b, n, s); }
+    bool write(uint64_t b, uint32_t n, const void *s) {
+      if (!native_ufs_store_write(b, n, s)) return false;
+      if (&gta4l_store_cut_mode && gta4l_store_cut_mode) {
+        uint64_t records = persist::recordBlocks(overlay.pages);
+        bool page = b >= 1 + records, record = b >= 1 && b < 1 + records;
+        if ((gta4l_store_cut_mode == 1 && page) ||
+            (gta4l_store_cut_mode == 2 && record)) {
+          panic("GTA4L-STORE-CUT mode=%u block=%llu", gta4l_store_cut_mode,
+              (unsigned long long)b);
+        }
+      }
+      return true;
+    }
     bool sync() { return native_ufs_store_sync(); }
   };
   void persistFailed() { overlay.active = false; native_data_persist_state = 5; __atomic_fetch_add(&native_data_persist_errors, 1, __ATOMIC_RELAXED); }
