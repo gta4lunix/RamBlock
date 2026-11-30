@@ -84,6 +84,22 @@ int main() {
   }
   // Overwriting a present page keeps it present.
   { unsigned before = m.writes; assert(o.writePage(m, 0, pageOf(0x12).data()) && m.writes > before && o.present == 11); }
+
+  // A single valid record is repaired before a read-write open serves reads.
+  { Medium t = m; uint64_t ri = recordIndex(pages, 0, 1);
+    uint64_t rb = 1 + (ri * kRecordBytes) / kBlock;
+    memset(&t.data[rb * kBlock + (ri * kRecordBytes) % kBlock], 0, kRecordBytes);
+    Overlay w; std::vector<uint8_t> b2(bits.size());
+    assert(w.open(t, pages, seedA, false, b2.data()) == Open::Resumed && w.repaired == 1 && w.has(0));
+    Overlay r; std::vector<uint8_t> b3(bits.size());
+    assert(r.open(t, pages, seedA, true, b3.data()) == Open::Resumed && r.present == 11); }
+
+  // A read-only open leaves the missing copy alone.
+  { Medium t = m; uint64_t ri = recordIndex(pages, 0, 1);
+    uint64_t rb = 1 + (ri * kRecordBytes) / kBlock;
+    memset(&t.data[rb * kBlock + (ri * kRecordBytes) % kBlock], 0, kRecordBytes);
+    unsigned before = t.writes; Overlay r; std::vector<uint8_t> b2(bits.size());
+    assert(r.open(t, pages, seedA, true, b2.data()) == Open::Resumed && r.repaired == 0 && t.writes == before); }
   // Another seed is stale; read-write open starts a new epoch.
   { Medium copy = m; Overlay r; std::vector<uint8_t> b2(bits.size());
     assert(r.open(copy, pages, seedB, true, b2.data()) == Open::Blank && r.header == 3 && r.present == 0);

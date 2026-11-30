@@ -43,7 +43,7 @@ unsigned native_ufs_store_gpt_check(void) __attribute__((weak_import));
 volatile uint32_t native_data_persist_state = 0, native_data_persist_header = 9, native_data_persist_gpt = 0xff, native_data_persist_gpt_after = 0xff;
 volatile uint64_t native_data_persist_pages = 0, native_data_persist_loaded = 0, native_data_persist_writes = 0,
                   native_data_persist_syncs = 0, native_data_persist_errors = 0, native_data_persist_first_lba = 0,
-                  native_data_persist_present = 0;
+                  native_data_persist_present = 0, native_data_persist_repaired = 0;
 }
 
 class NativeRamBlock : public IOBlockStorageDevice {
@@ -153,6 +153,7 @@ public:
           }
         }
         native_data_persist_present = overlay.present;
+        native_data_persist_repaired = overlay.repaired;
         native_data_persist_gpt_after = native_ufs_store_gpt_check();
       }
     }

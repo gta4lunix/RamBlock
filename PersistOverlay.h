@@ -119,7 +119,7 @@ inline bool attachPublishes (const AttachFacts &f)
 }
 
 struct Overlay {
-  uint64_t pages = 0, generation = 0, present = 0;
+  uint64_t pages = 0, generation = 0, present = 0, repaired = 0;
   uint8_t *records = nullptr;      // recordBlocks(pages) * kBlock bytes, owned by the caller
   bool readOnly = true, active = false;
   int header = -1;                 // checkHeader result at open
@@ -152,7 +152,7 @@ struct Overlay {
   // area is zeroed first and the header last, so a tear leaves no valid header.
   template <class Ops> Open open (Ops &ops, uint64_t pageCount, const uint8_t seed[32], bool ro, uint8_t *recordBuffer, bool discard = false)
   {
-    pages = pageCount; records = recordBuffer; readOnly = ro; present = 0; active = false; generation = 0;
+    pages = pageCount; records = recordBuffer; readOnly = ro; present = 0; active = false; generation = 0; repaired = 0;
     uint8_t *block = records;  // one record block of scratch; reloaded below
     uint32_t epoch = 0;
     if (!pages || !records || !ops.read (0, 1, block)) return Open::Failed;
@@ -162,6 +162,23 @@ struct Overlay {
     if (header == 0) {
       for (uint64_t b = 0; b < recordBlocks (pages); ++b) if (!ops.read (1 + b, 1, records + b * kBlock)) return Open::Failed;
       for (uint64_t i = 0; i < pages; ++i) if (has (i)) ++present;
+      // A page whose second record write was refused keeps one valid copy. Its
+      // record block can later be torn by another page's write, which would
+      // erase the only copy, so restore the missing copy before serving reads.
+      if (!readOnly) {
+        for (uint64_t i = 0; i < pages; ++i) {
+          uint64_t ri0 = recordIndex (pages, i, 0), ri1 = recordIndex (pages, i, 1);
+          bool v0 = recordValid (records + ri0 * kRecordBytes, uint32_t (generation), nullptr, nullptr);
+          bool v1 = recordValid (records + ri1 * kRecordBytes, uint32_t (generation), nullptr, nullptr);
+          if (v0 == v1) continue;
+          uint64_t good = v0 ? ri0 : ri1, missing = v0 ? ri1 : ri0;
+          memcpy (records + missing * kRecordBytes, records + good * kRecordBytes, kRecordBytes);
+          uint64_t rb = (missing * kRecordBytes) / kBlock;
+          if (!ops.write (1 + rb, 1, records + rb * kBlock)) return Open::Failed;
+          ++repaired;
+        }
+        if (repaired && !ops.sync ()) return Open::Failed;
+      }
       active = true;
       return Open::Resumed;
     }
