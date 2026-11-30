@@ -39,7 +39,6 @@ int native_ufs_store_write(uint64_t, uint32_t, const void *) __attribute__((weak
 int native_ufs_store_sync(void) __attribute__((weak_import));
 unsigned native_ufs_store_gpt_check(void) __attribute__((weak_import));
 extern volatile uint32_t gta4l_store_cut_mode __attribute__((weak_import));
-extern "C" void panic(const char *, ...) __attribute__((noreturn));
 // Diagnostics. state: 0 off, 1 blank (read-only probe), 2 resumed, 3 fresh, 4 refused/failed, 5 degraded after an I/O error,
 // 6 resumed read-only (probe). header: persist::checkHeader result.
 volatile uint32_t native_data_persist_state = 0, native_data_persist_header = 9, native_data_persist_gpt = 0xff, native_data_persist_gpt_after = 0xff;
@@ -68,11 +67,12 @@ class NativeRamBlock : public IOBlockStorageDevice {
   // window. A failed store write stops all further writes (a page the system was told is written must be on the medium).
   bool direct = false, directFailed = false;
   struct StoreOps {
+    NativeRamBlock *self;
     bool read(uint64_t b, uint32_t n, void *d) { __atomic_fetch_add(&native_data_persist_loaded, n, __ATOMIC_RELAXED); return native_ufs_store_read(b, n, d); }
     bool write(uint64_t b, uint32_t n, const void *s) {
       if (!native_ufs_store_write(b, n, s)) return false;
       if (&gta4l_store_cut_mode && gta4l_store_cut_mode) {
-        uint64_t records = persist::recordBlocks(overlay.pages);
+        uint64_t records = persist::recordBlocks(self->overlay.pages);
         bool page = b >= 1 + records, record = b >= 1 && b < 1 + records;
         if ((gta4l_store_cut_mode == 1 && page) ||
             (gta4l_store_cut_mode == 2 && record)) {
@@ -123,7 +123,7 @@ public:
         uint64_t bb = persist::recordBlocks(pages);
         overlayBits = static_cast<uint8_t *>(IOMallocZero(bb * persist::kBlock));
         stage = static_cast<uint8_t *>(IOMallocZero(kStagePages * persist::kBlock));
-        StoreOps ops;
+        StoreOps ops = { this };
         result = overlayBits && stage ? overlay.open(ops, pages, seedHash, mode == 1, overlayBits, discardRequested())
                                                     : persist::Open::Failed;
         native_data_persist_header = static_cast<uint32_t>(overlay.header);
