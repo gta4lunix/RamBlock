@@ -114,6 +114,30 @@ int main() {
     assert(r.open(t, pages, seedA, true, b3.data()) == Open::Resumed &&
         r.has(0) && loadPage(r, t, 0, out) && allOf(out, 0x12)); }
 
+  // The failed overwrite must also leave the live open on the old record: an
+  // in-memory record that advanced before the medium accepted it would serve
+  // a page no later boot can find.
+  { Medium t = m; Overlay w; std::vector<uint8_t> b2(bits.size());
+    assert(w.open(t, pages, seedA, false, b2.data()) == Open::Resumed);
+    t.sectorsLeft = 8;
+    assert(!w.writePage(t, 0, pageOf(0x67).data()));
+    t.sectorsLeft = ~0u;
+    uint8_t out[kBlock];
+    assert(w.has(0) && loadPage(w, t, 0, out) && allOf(out, 0x12)); }
+
+  // A new page whose second record write fails is still readable from the one
+  // copy the medium accepted; the run reports failure and does not count it.
+  { Medium t = m; Overlay w; std::vector<uint8_t> b2(bits.size());
+    assert(w.open(t, pages, seedA, false, b2.data()) == Open::Resumed);
+    t.sectorsLeft = 16;                // page and first record fit, second does not
+    assert(!w.writePage(t, 200, pageOf(0x68).data()));
+    t.sectorsLeft = ~0u;
+    uint8_t out[kBlock];
+    assert(w.has(200) && loadPage(w, t, 200, out) && allOf(out, 0x68));
+    assert(w.present == 11);
+    Overlay r; std::vector<uint8_t> b3(bits.size());
+    assert(r.open(t, pages, seedA, true, b3.data()) == Open::Resumed && r.has(200) && r.present == 12); }
+
   // Damaged header is reported; read-write open replaces it.
   { Medium t = m; t.data[20] ^= 1; Overlay r; std::vector<uint8_t> b2(bits.size());
     assert(r.open(t, pages, seedA, true, b2.data()) == Open::Blank && r.header == 2);

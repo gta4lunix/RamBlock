@@ -240,8 +240,16 @@ struct Overlay {
         uint32_t off = uint32_t ((ri * kRecordBytes) % kBlock);
         uint8_t *recordBlock = records + rb * kBlock;
         if (!ops.read (1 + rb, 1, recordBlock)) return false;
+        uint8_t oldRecord[kRecordBytes];
+        memcpy (oldRecord, recordBlock + off, kRecordBytes);
         encodeRecord (recordBlock + off, newSequence, uint32_t (generation), newSlot);
-        if (!ops.write (1 + rb, 1, recordBlock)) return false;
+        if (!ops.write (1 + rb, 1, recordBlock)) {
+          // The in-memory record must not advance past the medium: a later
+          // read in this open would otherwise serve a page whose commit the
+          // medium never accepted.
+          memcpy (recordBlock + off, oldRecord, kRecordBytes);
+          return false;
+        }
       }
       if (!had) ++present;
     }
