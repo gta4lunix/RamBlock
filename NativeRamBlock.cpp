@@ -29,6 +29,11 @@ volatile uint64_t native_ram_block_writes = 0;
 volatile uint64_t native_ram_block_failures = 0;
 volatile uint64_t native_ram_block_resident_bytes = 0;
 volatile uint32_t native_ram_block_sparse = 0;
+volatile uint64_t native_ram_block_lock_wait_ns = 0;
+volatile uint64_t native_ram_block_lock_hold_ns = 0;
+volatile uint64_t native_ram_block_lock_hold_max_ns = 0;
+volatile uint64_t native_ram_block_read_bytes = 0;
+volatile uint64_t native_ram_block_write_bytes = 0;
 uint8_t native_ram_block_seed_sha256[32];
 // Optional persistence of the changed pages through a board-provided store window (see PersistOverlay.h). All weak: a build
 // without the provider keeps the volatile disk.
@@ -50,6 +55,18 @@ volatile uint64_t native_data_persist_pages = 0, native_data_persist_loaded = 0,
 class NativeRamBlock : public IOBlockStorageDevice {
   OSDeclareDefaultStructors(NativeRamBlock)
   IOLock *gate = nullptr;
+  void accountUnlock(uint64_t locked) {
+    uint64_t now = mach_absolute_time(), ns = 0;
+    uint64_t prior;
+    absolutetime_to_nanoseconds(now - locked, &ns);
+    __atomic_fetch_add(&native_ram_block_lock_hold_ns, ns, __ATOMIC_RELAXED);
+    prior = __atomic_load_n(&native_ram_block_lock_hold_max_ns, __ATOMIC_RELAXED);
+    while ((ns > prior) &&
+        !__atomic_compare_exchange_n(&native_ram_block_lock_hold_max_ns,
+        &prior, ns, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+    }
+    IOLockUnlock(gate);
+  }
   uint8_t *memory = nullptr;
   uint64_t capacity = 0;
   bool online = false;
@@ -294,8 +311,16 @@ IOReturn NativeRamBlock::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 blo
       (buffer->getDirection() != kIODirectionIn && buffer->getDirection() != kIODirectionOut)) return kIOReturnBadArgument;
   if (!gate) return kIOReturnNotReady;
   const uint64_t bytes = count * 512;
+  const bool directionOut = buffer->getDirection() == kIODirectionOut;
+  uint64_t lockBegin = mach_absolute_time(), lockWait = 0;
   IOLockLock(gate);
-  if (!online) { IOLockUnlock(gate); return kIOReturnNotReady; }
+  absolutetime_to_nanoseconds(mach_absolute_time() - lockBegin, &lockWait);
+  __atomic_fetch_add(&native_ram_block_lock_wait_ns, lockWait,
+      __ATOMIC_RELAXED);
+  __atomic_fetch_add(directionOut ? &native_ram_block_write_bytes :
+      &native_ram_block_read_bytes, bytes, __ATOMIC_RELAXED);
+  uint64_t lockedAt = mach_absolute_time();
+  if (!online) { accountUnlock(lockedAt); return kIOReturnNotReady; }
   uint64_t actual;bool noMemory=false;
   if(isBig && !direct) {
     // Before the store is attached (APFS probes the disk for its volume UUID long before the kernel asks for the Data volume, which is what
@@ -317,11 +342,11 @@ IOReturn NativeRamBlock::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 blo
       __atomic_fetch_add(&native_ram_block_reads,1,__ATOMIC_RELAXED);
       IOReturn early=done==bytes?kIOReturnSuccess:kIOReturnIOError;
       if(early)__atomic_fetch_add(&native_ram_block_failures,1,__ATOMIC_RELAXED);
-      IOLockUnlock(gate);
+      accountUnlock(lockedAt);
       completion->action(completion->target,completion->parameter,early,done);
       return kIOReturnSuccess;
     }
-    IOLockUnlock(gate);return kIOReturnNotReady;
+    accountUnlock(lockedAt);return kIOReturnNotReady;
   }
   if(sparse.pages||isBig){
     struct Operations {
@@ -374,7 +399,7 @@ IOReturn NativeRamBlock::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 blo
   }
   IOReturn status = actual == bytes ? kIOReturnSuccess : noMemory ? kIOReturnNoMemory : kIOReturnIOError;
   if (status) __atomic_fetch_add(&native_ram_block_failures, 1, __ATOMIC_RELAXED);
-  IOLockUnlock(gate);
+  accountUnlock(lockedAt);
   completion->action(completion->target, completion->parameter, status, actual);
   return kIOReturnSuccess;
 }
