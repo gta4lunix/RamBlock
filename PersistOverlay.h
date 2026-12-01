@@ -256,7 +256,10 @@ struct Overlay {
         uint64_t rb = (ri * kRecordBytes) / kBlock;
         uint32_t off = uint32_t ((ri * kRecordBytes) % kBlock);
         uint8_t *recordBlock = records + rb * kBlock;
-        if (!ops.read (1 + rb, 1, recordBlock)) return false;
+        /* `records` is the media image read at open and updated on every
+         * successful record write. Re-reading the 4 KiB block here cost eight
+         * single-sector CMD17s per commit (each with its 40 us settle) and
+         * could only refresh bytes this single writer already owns. */
         uint8_t oldRecord[kRecordBytes];
         memcpy (oldRecord, recordBlock + off, kRecordBytes);
         encodeRecord (recordBlock + off, newSequence, uint32_t (generation), newSlot);

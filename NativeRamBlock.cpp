@@ -110,6 +110,13 @@ public:
     } else if (mode && !hasDriver) {
       native_data_persist_state = 4;
       IOLog("NativeRamBlock: persistent store refused: no store driver\n");
+    } else if ((mode == 1u) && isBig) {
+      /* Mode 1 restores the window into the RAM sparse disk. A >2 GiB seed keeps only its nonzero
+       * pages (SeedDisk.h), so sparse.pages is null and the loader would dereference it. Refuse
+       * instead of publishing a partly understood disk; mode 3 is the supported path. */
+      native_data_persist_pages = big.bytes / 4096;
+      native_data_persist_state = 4;
+      IOLog("NativeRamBlock: persistent store refused: mode 1 needs a RAM seed of at most 2 GiB\n");
     } else if (mode) {
       uint64_t pages = (isBig ? big.bytes : sparse.bytes) / 4096, first = 0;
       const char *why = "";
