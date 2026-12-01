@@ -14,6 +14,7 @@ struct Medium {                                         // a store of any size: 
     for (uint32_t i = 0; i < n; ++i) { auto it = blocks.find(b + i); if (it == blocks.end()) memset((uint8_t *) d + i * kBlock, 0xA5, kBlock); else memcpy((uint8_t *) d + i * kBlock, it->second.data(), kBlock); }
     return true; }
   bool write(uint64_t b, uint32_t n, const void *s) { ++writes; for (uint32_t i = 0; i < n; ++i) blocks[b + i].assign((const uint8_t *) s + i * kBlock, (const uint8_t *) s + (i + 1) * kBlock); return true; }
+  bool writeSector(uint64_t b, uint32_t s, const void *p) { ++writes; auto &v = blocks[b]; if (v.empty()) v.assign(kBlock, 0xA5); memcpy(v.data() + (size_t) s * 512, p, 512); return true; }
   bool sync() { return true; }
 };
 struct Buffer {

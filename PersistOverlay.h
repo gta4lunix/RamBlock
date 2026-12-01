@@ -261,12 +261,21 @@ struct Overlay {
          * single-sector CMD17s per commit (each with its 40 us settle) and
          * could only refresh bytes this single writer already owns. */
         uint8_t oldRecord[kRecordBytes];
+        uint32_t sector = off / 512U;
+        uint8_t *recordSector = recordBlock + sector * 512U;
+        uint8_t oldSector[512];
         memcpy (oldRecord, recordBlock + off, kRecordBytes);
+        memcpy (oldSector, recordSector, sizeof (oldSector));
         encodeRecord (recordBlock + off, newSequence, uint32_t (generation), newSlot);
-        if (!ops.write (1 + rb, 1, recordBlock)) {
+        // Only the 512-byte sector holding this record changes. Writing the
+        // whole 4 KiB block cost eight CMD24 for every record copy; the
+        // sector write costs one and leaves the other 255 records untouched.
+        if (!ops.writeSector (1 + rb, sector, recordSector)) {
           // The in-memory record must not advance past the medium: a later
           // read in this open would otherwise serve a page whose commit the
-          // medium never accepted.
+          // medium never accepted. Restore the whole sector in case the
+          // controller wrote part of it.
+          memcpy (recordSector, oldSector, sizeof (oldSector));
           memcpy (recordBlock + off, oldRecord, kRecordBytes);
           return false;
         }

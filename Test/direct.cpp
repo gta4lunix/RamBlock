@@ -12,6 +12,7 @@ struct Medium {
   explicit Medium(uint64_t n) : blocks(n * kBlock, 0xA5) {}
   bool read(uint64_t b, uint32_t n, void *d) { if (reads++ == failReadAt) return false; memcpy(d, &blocks[b * kBlock], (size_t) n * kBlock); return true; }
   bool write(uint64_t b, uint32_t n, const void *s) { if (writes++ == failWriteAt) return false; memcpy(&blocks[b * kBlock], s, (size_t) n * kBlock); return true; }
+  bool writeSector(uint64_t b, uint32_t s, const void *p) { if (writes++ == failWriteAt) return false; memcpy(&blocks[b * kBlock + (size_t) s * 512], p, 512); return true; }
   bool sync() { return true; }
 };
 struct Buffer {

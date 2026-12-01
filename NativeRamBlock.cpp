@@ -41,6 +41,7 @@ unsigned native_ufs_store_mode(void) __attribute__((weak_import));
 int native_ufs_store_open(uint64_t, uint64_t *, const char **) __attribute__((weak_import));
 int native_ufs_store_read(uint64_t, uint32_t, void *) __attribute__((weak_import));
 int native_ufs_store_write(uint64_t, uint32_t, const void *) __attribute__((weak_import));
+int native_ufs_store_write_sector(uint64_t, uint32_t, const void *) __attribute__((weak_import));
 int native_ufs_store_sync(void) __attribute__((weak_import));
 unsigned native_ufs_store_gpt_check(void) __attribute__((weak_import));
 extern volatile uint32_t gta4l_store_cut_mode __attribute__((weak_import));
@@ -101,6 +102,19 @@ class NativeRamBlock : public IOBlockStorageDevice {
       return true;
     }
     bool sync() { return native_ufs_store_sync(); }
+    // One 512-byte sector of a 4 KiB store block: the commit record lives in
+    // a fixed sector, so the other seven need no write.
+    bool writeSector(uint64_t b, uint32_t s, const void *d) {
+      if (!native_ufs_store_write_sector(b, s, d)) return false;
+      if (&gta4l_store_cut_mode && gta4l_store_cut_mode) {
+        uint64_t records = persist::recordBlocks(self.overlay.pages);
+        if ((gta4l_store_cut_mode == 2) && (b >= 1) && (b < 1 + records)) {
+          panic("GTA4L-STORE-CUT mode=%u block=%llu", gta4l_store_cut_mode,
+              (unsigned long long)b);
+        }
+      }
+      return true;
+    }
   };
   void persistFailed() { overlay.active = false; native_data_persist_state = 5; __atomic_fetch_add(&native_data_persist_errors, 1, __ATOMIC_RELAXED); }
 public:

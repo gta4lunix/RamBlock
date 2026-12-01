@@ -10,6 +10,7 @@ using namespace persist;
 struct Medium {
   std::vector<uint8_t> data;
   uint32_t sectorsLeft = ~0u;
+  uint32_t tearSectorOnce = 0;      // report success after writing half a sector
   unsigned writes = 0, syncs = 0, reads = 0;
   bool failSync = false;
   explicit Medium(uint64_t blocks) : data(blocks * kBlock, 0xA5) {}
@@ -29,6 +30,18 @@ struct Medium {
     return true;
   }
   bool sync() { ++syncs; return !failSync; }
+  bool writeSector(uint64_t b, uint32_t s, const void *p) {
+    ++writes;
+    if (!sectorsLeft) return false;
+    if (tearSectorOnce) {
+      --tearSectorOnce;
+      memcpy(&data[b * kBlock + (size_t) s * 512], p, 256);
+      return true;
+    }
+    memcpy(&data[b * kBlock + (size_t) s * 512], p, 512);
+    --sectorsLeft;
+    return true;
+  }
 };
 
 static std::vector<uint8_t> pageOf(uint8_t v) { return std::vector<uint8_t>(kBlock, v); }
@@ -145,7 +158,7 @@ int main() {
   // copy the medium accepted; the run reports failure and does not count it.
   { Medium t = m; Overlay w; std::vector<uint8_t> b2(bits.size());
     assert(w.open(t, pages, seedA, false, b2.data()) == Open::Resumed);
-    t.sectorsLeft = 16;                // page and first record fit, second does not
+    t.sectorsLeft = 9;                 // page and first record fit, second does not
     assert(!w.writePage(t, 200, pageOf(0x68).data()));
     t.sectorsLeft = ~0u;
     uint8_t out[kBlock];
@@ -174,10 +187,24 @@ int main() {
     assert(r.open(t, pages, seedA, true, b3.data()) == Open::Resumed && r.has(0) &&
         loadPage(r, t, 0, out) && allOf(out, 0xaa)); }
 
+  // Torn 512-byte record sector: the commit reports success but only half
+  // of the new record is durable. Its CRC fails, so the old copy wins.
+  { Medium t(windowBlocks(pages)); Overlay w; std::vector<uint8_t> b2(bits.size());
+    assert(w.open(t, pages, seedA, false, b2.data()) == Open::Fresh && w.writePage(t, 0, pageOf(0xaa).data()));
+    t.tearSectorOnce = 1;
+    assert(w.writePage(t, 0, pageOf(0xbb).data()));
+    t.tearSectorOnce = 0; t.sectorsLeft = ~0u;
+    Overlay r; std::vector<uint8_t> b3(bits.size()); uint8_t out[kBlock];
+    // If the tear left the new record valid it names the fully written
+    // slot; otherwise its CRC fails and the old copy wins. Either page is
+    // whole; a mixed page is the failure this case looks for.
+    assert(r.open(t, pages, seedA, true, b3.data()) == Open::Resumed && r.has(0) &&
+        loadPage(r, t, 0, out) && (allOf(out, 0xaa) || allOf(out, 0xbb))); }
+
   // Torn record block: old or new, never mixed.
   { Medium t(windowBlocks(pages)); Overlay w; std::vector<uint8_t> b2(bits.size());
     assert(w.open(t, pages, seedA, false, b2.data()) == Open::Fresh && w.writePage(t, 0, pageOf(0xaa).data()));
-    t.sectorsLeft = 8 + 3;             // page lands, record block tears
+    t.sectorsLeft = 8;                 // page lands, the record sector fails
     w.writePage(t, 0, pageOf(0xbb).data());
     t.sectorsLeft = ~0u;
     Overlay r; std::vector<uint8_t> b3(bits.size()); uint8_t out[kBlock];
@@ -189,7 +216,7 @@ int main() {
   { Medium t(windowBlocks(pages)); Overlay w; std::vector<uint8_t> b2(bits.size());
     assert(w.open(t, pages, seedA, false, b2.data()) == Open::Fresh);
     assert(w.writePage(t, 0, pageOf(0xaa).data()) && w.writePage(t, 1, pageOf(0xcc).data()));
-    t.sectorsLeft = 8 + 1;
+    t.sectorsLeft = 8;
     w.writePage(t, 0, pageOf(0xbb).data());
     t.sectorsLeft = ~0u;
     Overlay r; std::vector<uint8_t> b3(bits.size()); uint8_t out[kBlock];
