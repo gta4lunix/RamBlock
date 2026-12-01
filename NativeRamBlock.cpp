@@ -132,7 +132,7 @@ public:
     unsigned mode = &native_ufs_store_mode ? native_ufs_store_mode() : 0;
     bool ok = true, hasSeed = (sparse.pages || isBig);
     bool hasDriver = &native_ufs_store_open && &native_ufs_store_read && &native_ufs_store_write &&
-        &native_ufs_store_sync && &native_ufs_store_gpt_check;
+        &native_ufs_store_write_sector && &native_ufs_store_sync && &native_ufs_store_gpt_check;
     bool storeOpened = false, restored = true;
     persist::Open result = persist::Open::Failed;
     if (mode && !hasSeed) {
