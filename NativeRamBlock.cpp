@@ -385,16 +385,44 @@ IOReturn NativeRamBlock::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 blo
     if(direct){
       struct BufferOps {
         IOMemoryDescriptor *buffer;
-        uint64_t read(uint64_t at,void *p,uint64_t n){return buffer->readBytes(at,p,n);}
-        uint64_t copy(uint64_t at,const void *p,uint64_t n){return buffer->writeBytes(at,p,n);}
-      } bops={buffer};
-      StoreOps store(this);bool storeError=false;
-      if(write && directFailed)actual=0;
-      else actual=isBig?directDiskIO(big,overlay,store,stage,kStagePages,write,block*512,bytes,bops,&storeError)
-                       :directDiskIO(sparse,overlay,store,stage,kStagePages,write,block*512,bytes,bops,&storeError);
-      if(storeError){
-        if(write)directFailed=true;
-        native_data_persist_state=5;__atomic_fetch_add(&native_data_persist_errors,1,__ATOMIC_RELAXED);
+        uint64_t base;
+        uint64_t read(uint64_t at,void *p,uint64_t n){return buffer->readBytes(base+at,p,n);}
+        uint64_t copy(uint64_t at,const void *p,uint64_t n){return buffer->writeBytes(base+at,p,n);}
+      } bops={buffer,0};
+      StoreOps store(this);
+      // A Data write used to hold this lock for its whole request, which a
+      // large APFS run plus slow CMD24s can stretch to seconds; every read of
+      // a persisted page then queued behind it. Commit one page per hold, so
+      // the longest wait is one page commit. Reads take 8 pages at a time so
+      // adjacent slots still merge into one CMD18 per 32 KiB.
+      const uint32_t windowPages=write?1u:8u;
+      actual=0;
+      while(actual<bytes){
+        if(write && directFailed)break;
+        uint64_t at=block*512+actual;
+        uint64_t span=(uint64_t)windowPages*persist::kBlock-(at&4095);
+        if(span>bytes-actual)span=bytes-actual;
+        bool storeError=false;
+        bops.base=actual;
+        uint64_t got=isBig?directDiskIO(big,overlay,store,stage,windowPages,write,at,span,bops,&storeError)
+                          :directDiskIO(sparse,overlay,store,stage,windowPages,write,at,span,bops,&storeError);
+        actual+=got;
+        if(storeError){
+          if(write)directFailed=true;
+          native_data_persist_state=5;__atomic_fetch_add(&native_data_persist_errors,1,__ATOMIC_RELAXED);
+          break;
+        }
+        if(got!=span||actual>=bytes)break;
+        // Yield the lock, then revalidate what another request may have
+        // changed: stop() can take the volume offline, and another failed
+        // write latches writes closed.
+        accountUnlock(lockedAt);
+        uint64_t waitBegin=mach_absolute_time();
+        IOLockLock(gate);
+        absolutetime_to_nanoseconds(mach_absolute_time()-waitBegin,&lockWait);
+        __atomic_fetch_add(&native_ram_block_lock_wait_ns,lockWait,__ATOMIC_RELAXED);
+        lockedAt=mach_absolute_time();
+        if(!online)break;
       }
       if(write && actual){__atomic_fetch_add(&native_data_persist_writes,(actual+4095)/4096,__ATOMIC_RELAXED);__atomic_fetch_add(&native_data_persist_syncs,1,__ATOMIC_RELAXED);native_data_persist_present=overlay.present;}
     } else {
