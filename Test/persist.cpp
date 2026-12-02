@@ -3,6 +3,7 @@
 #include <cassert>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <vector>
 #include "../PersistOverlay.h"
 using namespace persist;
