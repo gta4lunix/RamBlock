@@ -233,5 +233,71 @@ int main() {
     Overlay r; std::vector<uint8_t> b3(bits.size()); uint8_t out[kBlock];
     assert(r.open(t, pages, seedA, true, b3.data()) == Open::Resumed && !r.has(2) && !loadPage(r, t, 2, out)); }
 
+  // Sector-boundary crash model: cut the medium after every 512-byte sector
+  // write of an overwrite, a first-ever page and a three-page run. Reopening
+  // must leave every touched page wholly old or wholly new; a first-ever page
+  // may instead be absent (no record names it).
+  {
+    Medium base(windowBlocks(pages)); Overlay w; std::vector<uint8_t> b0(bits.size());
+    assert(w.open(base, pages, seedA, false, b0.data()) == Open::Fresh);
+    assert(w.writePage(base, 0, pageOf(0xA0).data()));
+    assert(w.writePage(base, 1, pageOf(0xB0).data()));
+
+    auto cutLoop = [&](unsigned total,
+        const std::function<void(Overlay &, Medium &)> &operation,
+        const std::function<void(Overlay &, Medium &)> &verify) {
+      for (unsigned cut = 0; cut <= total; ++cut) {
+        Medium t = base;
+        Overlay o; std::vector<uint8_t> b1(bits.size());
+        assert(o.open(t, pages, seedA, false, b1.data()) == Open::Resumed);
+        t.sectorsLeft = cut;
+        operation(o, t);
+        t.sectorsLeft = ~0u;
+        Medium v = t;
+        Overlay r; std::vector<uint8_t> b2(bits.size());
+        assert(r.open(v, pages, seedA, true, b2.data()) == Open::Resumed);
+        verify(r, v);
+      }
+    };
+
+    // Overwrite: 8 slot sectors + 1 record sector.
+    cutLoop(9,
+        [&](Overlay &o, Medium &t) { (void) o.writePage(t, 0, pageOf(0xA1).data()); },
+        [&](Overlay &r, Medium &t) {
+          uint8_t out[kBlock];
+          assert(r.present == 2 && r.has(0) && loadPage(r, t, 0, out) &&
+              (allOf(out, 0xA0) || allOf(out, 0xA1)));
+          assert(r.has(1) && loadPage(r, t, 1, out) && allOf(out, 0xB0));
+        });
+
+    // First-ever page: 8 slot sectors + 2 record sectors.
+    cutLoop(10,
+        [&](Overlay &o, Medium &t) { (void) o.writePage(t, 2, pageOf(0xC0).data()); },
+        [&](Overlay &r, Medium &t) {
+          uint8_t out[kBlock];
+          assert(r.has(0) && loadPage(r, t, 0, out) && allOf(out, 0xA0));
+          assert(r.has(1) && loadPage(r, t, 1, out) && allOf(out, 0xB0));
+          assert(r.present == (r.has(2) ? 3u : 2u));
+          if (r.has(2)) assert(loadPage(r, t, 2, out) && allOf(out, 0xC0));
+        });
+
+    // Three-page run: 24 slot sectors + 2 existing + 2 new-page records.
+    std::vector<uint8_t> run(3 * kBlock);
+    memset(&run[0], 0xA2, kBlock);
+    memset(&run[kBlock], 0xB2, kBlock);
+    memset(&run[2 * kBlock], 0xC2, kBlock);
+    cutLoop(28,
+        [&](Overlay &o, Medium &t) { (void) o.writeRun(t, 0, 3, run.data()); },
+        [&](Overlay &r, Medium &t) {
+          uint8_t out[kBlock];
+          assert(r.has(0) && loadPage(r, t, 0, out) &&
+              (allOf(out, 0xA0) || allOf(out, 0xA2)));
+          assert(r.has(1) && loadPage(r, t, 1, out) &&
+              (allOf(out, 0xB0) || allOf(out, 0xB2)));
+          assert(r.present == (r.has(2) ? 3u : 2u));
+          if (r.has(2)) assert(loadPage(r, t, 2, out) && allOf(out, 0xC2));
+        });
+  }
+
   puts("PASS: v2 overlay header, slots, records, torn writes, reset");
 }

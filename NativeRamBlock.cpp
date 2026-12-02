@@ -86,12 +86,14 @@ class NativeRamBlock : public IOBlockStorageDevice {
   bool direct = false, directFailed = false;
   struct StoreOps {
     NativeRamBlock &self;
+    uint32_t recordsSinceSlot = 0;   // mode-3 cut: records after the last page slot
     explicit StoreOps(NativeRamBlock *owner) : self(*owner) {}
     bool read(uint64_t b, uint32_t n, void *d) { __atomic_fetch_add(&native_data_persist_loaded, n, __ATOMIC_RELAXED); return native_ufs_store_read(b, n, d); }
     bool write(uint64_t b, uint32_t n, const void *s) {
+      uint64_t records = persist::recordBlocks(self.overlay.pages);
+      if (b >= 1 + records) recordsSinceSlot = 0;   // a page slot starts a commit
       if (!native_ufs_store_write(b, n, s)) return false;
       if (&gta4l_store_cut_mode && gta4l_store_cut_mode) {
-        uint64_t records = persist::recordBlocks(self.overlay.pages);
         bool page = b >= 1 + records, record = b >= 1 && b < 1 + records;
         if ((gta4l_store_cut_mode == 1 && page) ||
             (gta4l_store_cut_mode == 2 && record)) {
@@ -105,9 +107,19 @@ class NativeRamBlock : public IOBlockStorageDevice {
     // One 512-byte sector of a 4 KiB store block: the commit record lives in
     // a fixed sector, so the other seven need no write.
     bool writeSector(uint64_t b, uint32_t s, const void *d) {
+      uint64_t records = persist::recordBlocks(self.overlay.pages);
+      if ((&gta4l_store_cut_mode) && (gta4l_store_cut_mode == 3) &&
+          (b >= 1) && (b < 1 + records)) {
+        /* A new page writes copy 0 then copy 1; cut before copy 1 so the
+         * audit sees exactly one durable record for a first-ever page. */
+        recordsSinceSlot++;
+        if (recordsSinceSlot == 2) {
+          panic("GTA4L-STORE-CUT mode=3 block=%llu sector=%u",
+              (unsigned long long)b, s);
+        }
+      }
       if (!native_ufs_store_write_sector(b, s, d)) return false;
       if (&gta4l_store_cut_mode && gta4l_store_cut_mode) {
-        uint64_t records = persist::recordBlocks(self.overlay.pages);
         if ((gta4l_store_cut_mode == 2) && (b >= 1) && (b < 1 + records)) {
           panic("GTA4L-STORE-CUT mode=%u block=%llu", gta4l_store_cut_mode,
               (unsigned long long)b);
