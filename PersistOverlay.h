@@ -160,7 +160,16 @@ struct Overlay {
     generation = epoch;
     if (header == 0 && discard && !ro) header = 3;
     if (header == 0) {
-      for (uint64_t b = 0; b < recordBlocks (pages); ++b) if (!ops.read (1 + b, 1, records + b * kBlock)) return Open::Failed;
+      /* Read the record area in 8-block (32 KiB) runs. One CMD18 per run
+       * replaces eight one-block reads, which is what made the 6 GiB open
+       * cost about 18 s of controller time. */
+      constexpr uint32_t kOpenBatch = 8;
+      uint64_t blocksTotal = recordBlocks (pages);
+      for (uint64_t b = 0; b < blocksTotal; b += kOpenBatch) {
+        uint32_t n = (blocksTotal - b < kOpenBatch) ?
+            uint32_t (blocksTotal - b) : kOpenBatch;
+        if (!ops.read (1 + b, n, records + b * kBlock)) return Open::Failed;
+      }
       for (uint64_t i = 0; i < pages; ++i) if (has (i)) ++present;
       // A page whose second record write was refused keeps one valid copy. Its
       // record block can later be torn by another page's write, which would
@@ -209,10 +218,21 @@ struct Overlay {
   {
     if (!active || !count || index >= pages || count > pages - index) return false;
     uint8_t *bytes = static_cast<uint8_t *> (data);
-    for (uint64_t i = index; i < index + count; ++i) {
+    for (uint64_t i = index; i < index + count;) {
       uint32_t slot = 0;
       if (!find (i, nullptr, &slot, nullptr)) return false;
-      if (!ops.read (pageBlock (pages, i, slot), 1, bytes + (i - index) * kBlock)) return false;
+      uint64_t first = pageBlock (pages, i, slot);
+      uint32_t n = 1;
+      /* Merge adjacent selected slots (page i slot 1 and page i+1 slot 0
+       * are consecutive blocks) so one store read serves the run. */
+      while (i + n < index + count) {
+        uint32_t next = 0;
+        if (!find (i + n, nullptr, &next, nullptr)) return false;
+        if (pageBlock (pages, i + n, next) != first + n) break;
+        ++n;
+      }
+      if (!ops.read (first, n, bytes + (i - index) * kBlock)) return false;
+      i += n;
     }
     return true;
   }
