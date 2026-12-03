@@ -32,6 +32,15 @@ volatile uint32_t native_ram_block_sparse = 0;
 volatile uint64_t native_ram_block_lock_wait_ns = 0;
 volatile uint64_t native_ram_block_lock_hold_ns = 0;
 volatile uint64_t native_ram_block_lock_hold_max_ns = 0;
+volatile uint64_t native_ram_block_read_lock_wait_ns = 0;
+volatile uint64_t native_ram_block_write_lock_wait_ns = 0;
+volatile uint64_t native_ram_block_read_lock_max_ns = 0;
+volatile uint64_t native_ram_block_write_lock_max_ns = 0;
+volatile uint64_t native_ram_block_read_waits = 0;
+volatile uint64_t native_ram_block_write_waits = 0;
+volatile uint64_t native_ram_block_read_wait_1ms = 0;
+volatile uint64_t native_ram_block_read_wait_10ms = 0;
+volatile uint64_t native_ram_block_read_wait_100ms = 0;
 volatile uint64_t native_ram_block_read_bytes = 0;
 volatile uint64_t native_ram_block_write_bytes = 0;
 uint8_t native_ram_block_seed_sha256[32];
@@ -51,6 +60,39 @@ volatile uint32_t native_data_persist_state = 0, native_data_persist_header = 9,
 volatile uint64_t native_data_persist_pages = 0, native_data_persist_loaded = 0, native_data_persist_writes = 0,
                   native_data_persist_syncs = 0, native_data_persist_errors = 0, native_data_persist_first_lba = 0,
                   native_data_persist_present = 0, native_data_persist_repaired = 0;
+}
+
+// q1: separate the RamBlock lock wait of reads and writes. The histogram
+// counts read lock acquisitions at or above each overlapping threshold.
+static void
+accountLockWait(bool write, uint64_t ns)
+{
+  volatile uint64_t *total = write ? &native_ram_block_write_lock_wait_ns :
+      &native_ram_block_read_lock_wait_ns;
+  volatile uint64_t *maximum = write ? &native_ram_block_write_lock_max_ns :
+      &native_ram_block_read_lock_max_ns;
+  uint64_t prior;
+
+  __atomic_fetch_add(total, ns, __ATOMIC_RELAXED);
+  prior = __atomic_load_n(maximum, __ATOMIC_RELAXED);
+  while ((ns > prior) && !__atomic_compare_exchange_n(maximum, &prior, ns, 0,
+      __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+  }
+  if (write) {
+    __atomic_fetch_add(&native_ram_block_write_waits, 1u, __ATOMIC_RELAXED);
+  } else {
+    __atomic_fetch_add(&native_ram_block_read_waits, 1u, __ATOMIC_RELAXED);
+    if (ns >= 100000000ull) {
+      __atomic_fetch_add(&native_ram_block_read_wait_100ms, 1u,
+          __ATOMIC_RELAXED);
+    } else if (ns >= 10000000ull) {
+      __atomic_fetch_add(&native_ram_block_read_wait_10ms, 1u,
+          __ATOMIC_RELAXED);
+    } else if (ns >= 1000000ull) {
+      __atomic_fetch_add(&native_ram_block_read_wait_1ms, 1u,
+          __ATOMIC_RELAXED);
+    }
+  }
 }
 
 class NativeRamBlock : public IOBlockStorageDevice {
@@ -343,6 +385,7 @@ IOReturn NativeRamBlock::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 blo
   absolutetime_to_nanoseconds(mach_absolute_time() - lockBegin, &lockWait);
   __atomic_fetch_add(&native_ram_block_lock_wait_ns, lockWait,
       __ATOMIC_RELAXED);
+  accountLockWait(directionOut, lockWait);
   __atomic_fetch_add(directionOut ? &native_ram_block_write_bytes :
       &native_ram_block_read_bytes, bytes, __ATOMIC_RELAXED);
   uint64_t lockedAt = mach_absolute_time();
@@ -421,6 +464,7 @@ IOReturn NativeRamBlock::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 blo
         IOLockLock(gate);
         absolutetime_to_nanoseconds(mach_absolute_time()-waitBegin,&lockWait);
         __atomic_fetch_add(&native_ram_block_lock_wait_ns,lockWait,__ATOMIC_RELAXED);
+        accountLockWait(directionOut,lockWait);
         lockedAt=mach_absolute_time();
         if(!online)break;
       }
