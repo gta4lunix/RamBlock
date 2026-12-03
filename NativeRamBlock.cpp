@@ -41,6 +41,7 @@ volatile uint64_t native_ram_block_write_waits = 0;
 volatile uint64_t native_ram_block_read_wait_1ms = 0;
 volatile uint64_t native_ram_block_read_wait_10ms = 0;
 volatile uint64_t native_ram_block_read_wait_100ms = 0;
+volatile uint32_t native_ram_block_read_waiters = 0;
 volatile uint64_t native_ram_block_read_bytes = 0;
 volatile uint64_t native_ram_block_write_bytes = 0;
 uint8_t native_ram_block_seed_sha256[32];
@@ -381,7 +382,13 @@ IOReturn NativeRamBlock::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 blo
   const uint64_t bytes = count * 512;
   const bool directionOut = buffer->getDirection() == kIODirectionOut;
   uint64_t lockBegin = mach_absolute_time(), lockWait = 0;
+  if (!directionOut) {
+    __atomic_fetch_add(&native_ram_block_read_waiters, 1u, __ATOMIC_RELAXED);
+  }
   IOLockLock(gate);
+  if (!directionOut) {
+    __atomic_fetch_sub(&native_ram_block_read_waiters, 1u, __ATOMIC_RELAXED);
+  }
   absolutetime_to_nanoseconds(mach_absolute_time() - lockBegin, &lockWait);
   __atomic_fetch_add(&native_ram_block_lock_wait_ns, lockWait,
       __ATOMIC_RELAXED);
@@ -460,8 +467,25 @@ IOReturn NativeRamBlock::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 blo
         // changed: stop() can take the volume offline, and another failed
         // write latches writes closed.
         accountUnlock(lockedAt);
+        // Fair handoff: a writer re-took the lock immediately between page
+        // commits and could starve a woken reader for seconds. When readers
+        // are queued, give one scheduling tick to the gate before re-taking
+        // it. Durability is unchanged; the reader and writer serialize on the
+        // same lock as before.
+        if (write && (__atomic_load_n(&native_ram_block_read_waiters,
+            __ATOMIC_RELAXED) != 0u)) {
+          IOSleep(1);
+        }
         uint64_t waitBegin=mach_absolute_time();
+        if (!write) {
+          __atomic_fetch_add(&native_ram_block_read_waiters, 1u,
+              __ATOMIC_RELAXED);
+        }
         IOLockLock(gate);
+        if (!write) {
+          __atomic_fetch_sub(&native_ram_block_read_waiters, 1u,
+              __ATOMIC_RELAXED);
+        }
         absolutetime_to_nanoseconds(mach_absolute_time()-waitBegin,&lockWait);
         __atomic_fetch_add(&native_ram_block_lock_wait_ns,lockWait,__ATOMIC_RELAXED);
         accountLockWait(directionOut,lockWait);
