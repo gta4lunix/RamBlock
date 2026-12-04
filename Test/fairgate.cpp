@@ -11,28 +11,35 @@
 #include <vector>
 #include "../FairGate.h"
 
-struct HostOps {
+struct HostCtx {
   std::mutex mutex;
   std::condition_variable cv;
-
-  void lock() { mutex.lock(); }
-  void unlock() { mutex.unlock(); }
-  uint64_t now() {
-    return (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(
-        std::chrono::steady_clock::now().time_since_epoch()).count();
-  }
-  int sleep(void *, uint64_t deadlineNs) {
-    std::unique_lock<std::mutex> l(mutex, std::adopt_lock);
-    const auto deadline = std::chrono::steady_clock::time_point(
-        std::chrono::nanoseconds(deadlineNs));
-    const auto result = cv.wait_until(l, deadline);
-    l.release();
-    return result == std::cv_status::timeout ? 1 : 0;
-  }
-  void wakeup(void *, bool) { cv.notify_all(); }
 };
 
-using Gate = FairGate<HostOps>;
+static void hostLock(void *c) { static_cast<HostCtx *>(c)->mutex.lock(); }
+static void hostUnlock(void *c) { static_cast<HostCtx *>(c)->mutex.unlock(); }
+static uint64_t hostNow(void *) {
+  return (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(
+      std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+static int hostSleep(void *c, void *, uint64_t deadlineNs) {
+  HostCtx &ctx = *static_cast<HostCtx *>(c);
+  std::unique_lock<std::mutex> l(ctx.mutex, std::adopt_lock);
+  const auto deadline = std::chrono::steady_clock::time_point(
+      std::chrono::nanoseconds(deadlineNs));
+  const auto result = ctx.cv.wait_until(l, deadline);
+  l.release();
+  return result == std::cv_status::timeout ? 1 : 0;
+}
+static void hostWakeup(void *c, void *, bool) {
+  static_cast<HostCtx *>(c)->cv.notify_all();
+}
+static FairGateOps hostOps(HostCtx &ctx) {
+  return FairGateOps{&ctx, hostLock, hostUnlock, hostNow, hostSleep,
+      hostWakeup};
+}
+
+using Gate = FairGate;
 
 static void policy(void) {
   using G = Gate;
@@ -63,9 +70,9 @@ struct Owner {
 };
 
 static void stress(void) {
-  HostOps ops;
+  HostCtx ctx;
   Gate gate;
-  gate.init(&ops);
+  gate.init(hostOps(ctx));
   Owner owner;
   std::atomic<bool> failed{false};
   std::vector<std::thread> threads;
@@ -92,9 +99,9 @@ static void stress(void) {
 }
 
 static void handoff(void) {
-  HostOps ops;
+  HostCtx ctx;
   Gate gate;
-  gate.init(&ops);
+  gate.init(hostOps(ctx));
   std::atomic<uint64_t> writerGrants{0};
   std::atomic<bool> readerStarted{false};
   std::atomic<bool> writerStop{false};
@@ -131,9 +138,9 @@ static void handoff(void) {
 }
 
 static void writerUnderReaderStream(void) {
-  HostOps ops;
+  HostCtx ctx;
   Gate gate;
-  gate.init(&ops);
+  gate.init(hostOps(ctx));
   std::atomic<bool> stop{false};
   std::atomic<int> readersDone{0};
   std::atomic<uint64_t> readerGrants{0};
@@ -168,9 +175,9 @@ static void writerUnderReaderStream(void) {
 }
 
 static void continuousReaders(void) {
-  HostOps ops;
+  HostCtx ctx;
   Gate gate;
-  gate.init(&ops);
+  gate.init(hostOps(ctx));
   std::atomic<bool> stop{false};
   std::atomic<uint64_t> writerGrants{0};
 

@@ -127,30 +127,46 @@ accountReadWaitHandoffs(uint64_t before)
   }
 }
 
+static void
+gateStateLock(void *ctx)
+{
+  IOLockLock(static_cast<IOLock *>(ctx));
+}
+
+static void
+gateStateUnlock(void *ctx)
+{
+  IOLockUnlock(static_cast<IOLock *>(ctx));
+}
+
+static uint64_t
+gateNow(void *)
+{
+  uint64_t ns = 0;
+  absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+  return ns;
+}
+
+static int
+gateSleep(void *ctx, void *event, uint64_t deadlineNs)
+{
+  AbsoluteTime deadline;
+  nanoseconds_to_absolutetime(deadlineNs, &deadline);
+  return IOLockSleepDeadline(static_cast<IOLock *>(ctx), event, deadline,
+      THREAD_UNINT) == THREAD_AWAKENED ? 0 : 1;
+}
+
+static void
+gateWakeup(void *ctx, void *event, bool one)
+{
+  IOLockWakeup(static_cast<IOLock *>(ctx), event, one);
+}
+
 class NativeRamBlock : public IOBlockStorageDevice {
   OSDeclareDefaultStructors(NativeRamBlock)
   IOLock *gate = nullptr;
-  struct GateOps {
-    IOLock *state = nullptr;
-    void lock() { IOLockLock(state); }
-    void unlock() { IOLockUnlock(state); }
-    uint64_t now() {
-      uint64_t ns = 0;
-      absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
-      return ns;
-    }
-    int sleep(void *event, uint64_t deadlineNs) {
-      AbsoluteTime deadline;
-      nanoseconds_to_absolutetime(deadlineNs, &deadline);
-      return IOLockSleepDeadline(state, event, deadline, THREAD_UNINT) ==
-          THREAD_AWAKENED ? 0 : 1;
-    }
-    void wakeup(void *event, bool one) {
-      IOLockWakeup(state, event, one);
-    }
-  };
-  GateOps gateOps;
-  FairGate<GateOps> fair;
+  FairGateOps gateOps = {};
+  FairGate fair;
   void accountUnlock(uint64_t locked, bool write) {
     uint64_t now = mach_absolute_time(), ns = 0;
     uint64_t prior;
@@ -401,8 +417,9 @@ bool NativeRamBlock::start(IOService *provider)
       physical < gPhysBase || bytes > gPhysSize || physical - gPhysBase > gPhysSize - bytes) return false;
   memory = reinterpret_cast<uint8_t *>(ml_static_ptovirt(physical));
   if (!memory || !(gate = IOLockAlloc())) return false;
-  gateOps.state = gate;
-  fair.init(&gateOps);
+  gateOps = FairGateOps{gate, gateStateLock, gateStateUnlock, gateNow,
+      gateSleep, gateWakeup};
+  fair.init(gateOps);
   uint64_t logical=bytes;
   if(packedInput){
     if(!ramPackedLayout(memory,bytes,&logical))return false;

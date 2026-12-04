@@ -9,12 +9,20 @@
 //
 // Readers are preferred. After kReaderStreak consecutive reader grants a
 // waiting writer is admitted, so a continuous reader stream cannot starve
-// writes. The state and the policy live here so the host tests and the kernel
-// run the same code; Ops supplies the lock, sleep, wakeup and clock.
+// writes. A function-pointer ops table keeps this non-templated for the
+// clang-24 kernel build; the host tests and the kernel run the same class.
 
 #include <cstdint>
 
-template <class Ops>
+struct FairGateOps {
+  void *ctx;
+  void (*lock)(void *ctx);
+  void (*unlock)(void *ctx);
+  uint64_t (*now)(void *ctx);
+  int (*sleep)(void *ctx, void *event, uint64_t deadlineNs);
+  void (*wakeup)(void *ctx, void *event, bool one);
+};
+
 class FairGate {
 public:
   static constexpr uint32_t kReaderStreak = 4u;
@@ -22,7 +30,7 @@ public:
   static constexpr uint32_t kWriteClass = 2u;
   static constexpr uint64_t kSleepSliceNs = 100000000ull;  // 100 ms recheck
 
-  void init(Ops *ops_, uint32_t streak = kReaderStreak) {
+  void init(const FairGateOps &ops_, uint32_t streak = kReaderStreak) {
     ops = ops_;
     streakCap = streak ? streak : 1u;
     busy = false;
@@ -36,12 +44,11 @@ public:
     readerStreakHits = 0;
   }
 
-  // Take the gate as a reader (write=false) or a writer (write=true).
   void acquire(bool write) {
-    ops->lock();
+    ops.lock(ops.ctx);
     if (!busy) {
       busy = true;
-      ops->unlock();
+      ops.unlock(ops.ctx);
       return;
     }
     if (write) {
@@ -52,30 +59,24 @@ public:
       if (readersWaiting > readerQueueMax) readerQueueMax = readersWaiting;
     }
     const uint32_t cls = write ? kWriteClass : kReadClass;
-    // Sleep before looking at the grant: an arrival must queue, and may not
-    // steal a handoff that was recorded for an earlier waiter.
     for (;;) {
-      const uint64_t deadline = ops->now() + kSleepSliceNs;
-      const int slept = ops->sleep(write ? &writeEvent : &readEvent, deadline);
+      const uint64_t deadline = ops.now(ops.ctx) + kSleepSliceNs;
+      const int slept = ops.sleep(ops.ctx,
+          write ? &writeEvent : &readEvent, deadline);
       if (grant == cls) {
-        if (slept != 0) {
-          // The handoff was recorded but no wakeup reached us; take it after
-          // the bounded recheck and count the lost wakeup.
-          ++lostWakeups;
-        }
+        if (slept != 0) ++lostWakeups;
         break;
       }
     }
     grant = 0;
     if (write) --writersWaiting;
     else --readersWaiting;
-    ops->unlock();
+    ops.unlock(ops.ctx);
   }
 
-  // Release the gate and hand it directly to the next owner, if any.
   void release(bool write) {
     (void)write;
-    ops->lock();
+    ops.lock(ops.ctx);
     const uint32_t next = pickNext(readersWaiting, writersWaiting,
         readerStreak, streakCap);
     if (next == kReadClass) {
@@ -86,14 +87,13 @@ public:
     }
     if (next != 0) {
       grant = next;
-      ops->wakeup(next == kReadClass ? &readEvent : &writeEvent, true);
+      ops.wakeup(ops.ctx, next == kReadClass ? &readEvent : &writeEvent, true);
     } else {
       busy = false;
     }
-    ops->unlock();
+    ops.unlock(ops.ctx);
   }
 
-  // Pure policy, exposed for the unit test.
   static uint32_t pickNext(uint32_t readers, uint32_t writers, uint32_t streak,
       uint32_t cap) {
     if ((readers != 0) && ((writers == 0) || (streak < cap))) {
@@ -109,7 +109,7 @@ public:
   uint32_t readerStreakHitCount(void) const { return readerStreakHits; }
 
 private:
-  Ops *ops = nullptr;
+  FairGateOps ops = {};
   uint32_t streakCap = kReaderStreak;
   bool busy = false;
   uint32_t readersWaiting = 0;
