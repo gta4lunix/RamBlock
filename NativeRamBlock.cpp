@@ -125,11 +125,12 @@ class NativeRamBlock : public IOBlockStorageDevice {
   OSDeclareDefaultStructors(NativeRamBlock)
   IOLock *gate = nullptr;
   IOLock *admission = nullptr;
+  uint32_t admissionEvent = 0;
   void accountReadAcquire(void) {
     if (__atomic_fetch_sub(&native_ram_block_read_waiters, 1u,
         __ATOMIC_RELAXED) == 1u) {
       IOLockLock(admission);
-      IOLockWakeup(admission, &native_ram_block_read_waiters, false);
+      IOLockWakeup(admission, &admissionEvent, false);
       IOLockUnlock(admission);
     }
   }
@@ -149,7 +150,7 @@ class NativeRamBlock : public IOBlockStorageDevice {
       deadline += mach_absolute_time();
       while (__atomic_load_n(&native_ram_block_read_waiters,
           __ATOMIC_RELAXED) != 0u) {
-        if (IOLockSleepDeadline(admission, &native_ram_block_read_waiters,
+        if (IOLockSleepDeadline(admission, &admissionEvent,
             deadline, THREAD_UNINT) != THREAD_AWAKENED) {
           break;
         }
