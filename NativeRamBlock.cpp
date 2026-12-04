@@ -19,6 +19,7 @@
 #include "SparseDisk.h"
 #include "PersistOverlay.h"
 #include "DirectDisk.h"
+#include "FairGate.h"
 
 extern "C" {
 extern unsigned long gPhysBase, gPhysSize;
@@ -49,6 +50,11 @@ volatile uint64_t native_ram_block_gate_handoffs = 0;
 volatile uint64_t native_ram_block_read_wait_handoffs_max = 0;
 volatile uint64_t native_ram_block_writer_deferrals = 0;
 volatile uint64_t native_ram_block_writer_deferral_timeouts = 0;
+volatile uint64_t native_ram_block_write_hold_100ms = 0;
+volatile uint64_t native_ram_block_reader_streak_hits = 0;
+volatile uint64_t native_ram_block_gate_lost_wakeups = 0;
+volatile uint32_t native_ram_block_reader_queue_max = 0;
+volatile uint32_t native_ram_block_writer_queue_max = 0;
 volatile uint64_t native_ram_block_read_bytes = 0;
 volatile uint64_t native_ram_block_write_bytes = 0;
 uint8_t native_ram_block_seed_sha256[32];
@@ -124,45 +130,27 @@ accountReadWaitHandoffs(uint64_t before)
 class NativeRamBlock : public IOBlockStorageDevice {
   OSDeclareDefaultStructors(NativeRamBlock)
   IOLock *gate = nullptr;
-  IOLock *admission = nullptr;
-  uint32_t admissionEvent = 0;
-  void accountReadAcquire(void) {
-    if (__atomic_fetch_sub(&native_ram_block_read_waiters, 1u,
-        __ATOMIC_RELAXED) == 1u) {
-      IOLockLock(admission);
-      IOLockWakeup(admission, &admissionEvent, false);
-      IOLockUnlock(admission);
+  struct GateOps {
+    IOLock *state = nullptr;
+    void lock() { IOLockLock(state); }
+    void unlock() { IOLockUnlock(state); }
+    uint64_t now() {
+      uint64_t ns = 0;
+      absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+      return ns;
     }
-  }
-  void gateWriterWaitForReaders(void) {
-    AbsoluteTime deadline;
-
-    if (__atomic_load_n(&native_ram_block_read_waiters,
-        __ATOMIC_RELAXED) == 0u) {
-      return;
+    int sleep(void *event, uint64_t deadlineNs) {
+      AbsoluteTime deadline;
+      nanoseconds_to_absolutetime(deadlineNs, &deadline);
+      return IOLockSleepDeadline(state, event, deadline, THREAD_UNINT) ==
+          THREAD_AWAKENED ? 0 : 1;
     }
-    __atomic_fetch_add(&native_ram_block_writer_deferrals, 1u,
-        __ATOMIC_RELAXED);
-    IOLockLock(admission);
-    if (__atomic_load_n(&native_ram_block_read_waiters,
-        __ATOMIC_RELAXED) != 0u) {
-      nanoseconds_to_absolutetime(50000000ull, &deadline);
-      deadline += mach_absolute_time();
-      while (__atomic_load_n(&native_ram_block_read_waiters,
-          __ATOMIC_RELAXED) != 0u) {
-        if (IOLockSleepDeadline(admission, &admissionEvent,
-            deadline, THREAD_UNINT) != THREAD_AWAKENED) {
-          break;
-        }
-      }
-      if (__atomic_load_n(&native_ram_block_read_waiters,
-          __ATOMIC_RELAXED) != 0u) {
-        __atomic_fetch_add(&native_ram_block_writer_deferral_timeouts, 1u,
-            __ATOMIC_RELAXED);
-      }
+    void wakeup(void *event, bool one) {
+      IOLockWakeup(state, event, one);
     }
-    IOLockUnlock(admission);
-  }
+  };
+  GateOps gateOps;
+  FairGate<GateOps> fair;
   void accountUnlock(uint64_t locked, bool write) {
     uint64_t now = mach_absolute_time(), ns = 0;
     uint64_t prior;
@@ -180,8 +168,20 @@ class NativeRamBlock : public IOBlockStorageDevice {
     while ((ns > prior) && !__atomic_compare_exchange_n(holdMax, &prior, ns,
         0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
     }
+    if (write && (ns >= 100000000ull)) {
+      __atomic_fetch_add(&native_ram_block_write_hold_100ms, 1u,
+          __ATOMIC_RELAXED);
+    }
     __atomic_fetch_add(&native_ram_block_gate_handoffs, 1u, __ATOMIC_RELAXED);
-    IOLockUnlock(gate);
+    fair.release(write);
+    __atomic_store_n(&native_ram_block_reader_queue_max,
+        fair.readerQueueMaxValue(), __ATOMIC_RELAXED);
+    __atomic_store_n(&native_ram_block_writer_queue_max,
+        fair.writerQueueMaxValue(), __ATOMIC_RELAXED);
+    __atomic_store_n(&native_ram_block_reader_streak_hits,
+        fair.readerStreakHitCount(), __ATOMIC_RELAXED);
+    __atomic_store_n(&native_ram_block_gate_lost_wakeups,
+        fair.lostWakeupCount(), __ATOMIC_RELAXED);
   }
   uint8_t *memory = nullptr;
   uint64_t capacity = 0;
@@ -253,8 +253,8 @@ public:
   static bool discardRequested() { uint32_t v = 0; return PE_parse_boot_argn("sheng-data-reset", &v, sizeof v) && (v == 1 || v == 2); }
   bool attachStore() {
     if (!gate) return false;
-    IOLockLock(gate);
-    if (storeAttached) { bool ok = !storeRefused; IOLockUnlock(gate); return ok; }
+    fair.acquire(true);
+    if (storeAttached) { bool ok = !storeRefused; fair.release(true); return ok; }
     storeAttached = true;
     unsigned mode = &native_ufs_store_mode ? native_ufs_store_mode() : 0;
     bool ok = true, hasSeed = (sparse.pages || isBig);
@@ -339,16 +339,16 @@ public:
     }
     if (mode) ok = persist::attachPublishes({mode, hasSeed, hasDriver, storeOpened, restored, result});
     storeRefused = !ok;
-    IOLockUnlock(gate);
+    fair.release(true);
     return ok;
   }
 
   bool available() const { return online && (memory || sparse.pages || isBig) && capacity; }
   bool seedInfo(uint64_t *base,uint64_t *bytes,uint8_t hash[32]) {
     if(!gate || !base || !bytes || !hash)return false;
-    IOLockLock(gate);bool ready=available();
+    fair.acquire(true);bool ready=available();
     if(ready){*base=(sparse.pages||isBig)?0:reinterpret_cast<uint64_t>(memory);*bytes=capacity*512;memcpy(hash,seedHash,32);}
-    IOLockUnlock(gate);return ready;
+    fair.release(true);return ready;
   }
   bool start(IOService *) override;
   void stop(IOService *) override;
@@ -400,7 +400,9 @@ bool NativeRamBlock::start(IOService *provider)
   if (!bytes || bytes > 0x80000000 || (physical & 4095) || (!packedInput && (bytes & 4095)) ||
       physical < gPhysBase || bytes > gPhysSize || physical - gPhysBase > gPhysSize - bytes) return false;
   memory = reinterpret_cast<uint8_t *>(ml_static_ptovirt(physical));
-  if (!memory || !(gate = IOLockAlloc()) || !(admission = IOLockAlloc())) return false;
+  if (!memory || !(gate = IOLockAlloc())) return false;
+  gateOps.state = gate;
+  fair.init(&gateOps);
   uint64_t logical=bytes;
   if(packedInput){
     if(!ramPackedLayout(memory,bytes,&logical))return false;
@@ -453,19 +455,14 @@ IOReturn NativeRamBlock::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 blo
   if (!gate) return kIOReturnNotReady;
   const uint64_t bytes = count * 512;
   const bool directionOut = buffer->getDirection() == kIODirectionOut;
-  if (directionOut) {
-    gateWriterWaitForReaders();
-  }
   uint64_t lockBegin = mach_absolute_time(), lockWait = 0;
   uint64_t readHandoffsBefore = 0u;
   if (!directionOut) {
     readHandoffsBefore = __atomic_load_n(&native_ram_block_gate_handoffs,
         __ATOMIC_RELAXED);
-    __atomic_fetch_add(&native_ram_block_read_waiters, 1u, __ATOMIC_RELAXED);
   }
-  IOLockLock(gate);
+  fair.acquire(directionOut);
   if (!directionOut) {
-    accountReadAcquire();
     accountReadWaitHandoffs(readHandoffsBefore);
   }
   absolutetime_to_nanoseconds(mach_absolute_time() - lockBegin, &lockWait);
@@ -546,22 +543,14 @@ IOReturn NativeRamBlock::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 blo
         // changed: stop() can take the volume offline, and another failed
         // write latches writes closed.
         accountUnlock(lockedAt, directionOut);
-        // q4: every write acquisition yields to queued readers, not only a
-        // single scheduling tick on the per-page relock.
-        if (write) {
-          gateWriterWaitForReaders();
-        }
         uint64_t waitBegin=mach_absolute_time();
         uint64_t relockHandoffs=0u;
         if (!write) {
           relockHandoffs = __atomic_load_n(&native_ram_block_gate_handoffs,
               __ATOMIC_RELAXED);
-          __atomic_fetch_add(&native_ram_block_read_waiters, 1u,
-              __ATOMIC_RELAXED);
         }
-        IOLockLock(gate);
+        fair.acquire(directionOut);
         if (!write) {
-          accountReadAcquire();
           accountReadWaitHandoffs(relockHandoffs);
         }
         absolutetime_to_nanoseconds(mach_absolute_time()-waitBegin,&lockWait);
@@ -606,7 +595,7 @@ IOReturn NativeRamBlock::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 blo
 
 void NativeRamBlock::stop(IOService *provider)
 {
-  if (gate) { IOLockLock(gate); online = false; IOLockUnlock(gate); }
+  if (gate) { fair.acquire(true); online = false; fair.release(true); }
   IOBlockStorageDevice::stop(provider);
 }
 
@@ -620,7 +609,6 @@ void NativeRamBlock::free()
     if (big.page) IOFree(big.page, (big.capacity ? big.capacity : 1) * sizeof(uint8_t *));
     big = {}; isBig = false;
   }
-  if (admission) { IOLockFree(admission); admission = nullptr; }
   if (gate) { IOLockFree(gate); gate = nullptr; }
   if(sparse.pages){
     for(uint64_t i=0;i<sparse.bytes/4096;++i)if(sparse.pages[i])IOFree(sparse.pages[i],4096);
