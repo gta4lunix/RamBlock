@@ -42,6 +42,10 @@ volatile uint64_t native_ram_block_read_wait_1ms = 0;
 volatile uint64_t native_ram_block_read_wait_10ms = 0;
 volatile uint64_t native_ram_block_read_wait_100ms = 0;
 volatile uint32_t native_ram_block_read_waiters = 0;
+volatile uint64_t native_ram_block_read_lock_hold_max_ns = 0;
+volatile uint64_t native_ram_block_write_lock_hold_max_ns = 0;
+volatile uint64_t native_ram_block_gate_handoffs = 0;
+volatile uint64_t native_ram_block_read_wait_handoffs_max = 0;
 volatile uint64_t native_ram_block_read_bytes = 0;
 volatile uint64_t native_ram_block_write_bytes = 0;
 uint8_t native_ram_block_seed_sha256[32];
@@ -96,12 +100,33 @@ accountLockWait(bool write, uint64_t ns)
   }
 }
 
+// q3: how many lock handoffs elapsed while a reader was waiting. A read wait
+// far above the longest single hold means the reader was passed over many
+// times, not blocked by one long media operation.
+static void
+accountReadWaitHandoffs(uint64_t before)
+{
+  uint64_t after = __atomic_load_n(&native_ram_block_gate_handoffs,
+      __ATOMIC_RELAXED);
+  uint64_t delta = after - before;
+  uint64_t prior = __atomic_load_n(
+      &native_ram_block_read_wait_handoffs_max, __ATOMIC_RELAXED);
+
+  while ((delta > prior) && !__atomic_compare_exchange_n(
+      &native_ram_block_read_wait_handoffs_max, &prior, delta, 0,
+      __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+  }
+}
+
 class NativeRamBlock : public IOBlockStorageDevice {
   OSDeclareDefaultStructors(NativeRamBlock)
   IOLock *gate = nullptr;
-  void accountUnlock(uint64_t locked) {
+  void accountUnlock(uint64_t locked, bool write) {
     uint64_t now = mach_absolute_time(), ns = 0;
     uint64_t prior;
+    volatile uint64_t *holdMax = write ?
+        &native_ram_block_write_lock_hold_max_ns :
+        &native_ram_block_read_lock_hold_max_ns;
     absolutetime_to_nanoseconds(now - locked, &ns);
     __atomic_fetch_add(&native_ram_block_lock_hold_ns, ns, __ATOMIC_RELAXED);
     prior = __atomic_load_n(&native_ram_block_lock_hold_max_ns, __ATOMIC_RELAXED);
@@ -109,6 +134,11 @@ class NativeRamBlock : public IOBlockStorageDevice {
         !__atomic_compare_exchange_n(&native_ram_block_lock_hold_max_ns,
         &prior, ns, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
     }
+    prior = __atomic_load_n(holdMax, __ATOMIC_RELAXED);
+    while ((ns > prior) && !__atomic_compare_exchange_n(holdMax, &prior, ns,
+        0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+    }
+    __atomic_fetch_add(&native_ram_block_gate_handoffs, 1u, __ATOMIC_RELAXED);
     IOLockUnlock(gate);
   }
   uint8_t *memory = nullptr;
@@ -382,12 +412,16 @@ IOReturn NativeRamBlock::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 blo
   const uint64_t bytes = count * 512;
   const bool directionOut = buffer->getDirection() == kIODirectionOut;
   uint64_t lockBegin = mach_absolute_time(), lockWait = 0;
+  uint64_t readHandoffsBefore = 0u;
   if (!directionOut) {
+    readHandoffsBefore = __atomic_load_n(&native_ram_block_gate_handoffs,
+        __ATOMIC_RELAXED);
     __atomic_fetch_add(&native_ram_block_read_waiters, 1u, __ATOMIC_RELAXED);
   }
   IOLockLock(gate);
   if (!directionOut) {
     __atomic_fetch_sub(&native_ram_block_read_waiters, 1u, __ATOMIC_RELAXED);
+    accountReadWaitHandoffs(readHandoffsBefore);
   }
   absolutetime_to_nanoseconds(mach_absolute_time() - lockBegin, &lockWait);
   __atomic_fetch_add(&native_ram_block_lock_wait_ns, lockWait,
@@ -396,7 +430,7 @@ IOReturn NativeRamBlock::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 blo
   __atomic_fetch_add(directionOut ? &native_ram_block_write_bytes :
       &native_ram_block_read_bytes, bytes, __ATOMIC_RELAXED);
   uint64_t lockedAt = mach_absolute_time();
-  if (!online) { accountUnlock(lockedAt); return kIOReturnNotReady; }
+  if (!online) { accountUnlock(lockedAt, directionOut); return kIOReturnNotReady; }
   uint64_t actual;bool noMemory=false;
   if(isBig && !direct) {
     // Before the store is attached (APFS probes the disk for its volume UUID long before the kernel asks for the Data volume, which is what
@@ -418,11 +452,11 @@ IOReturn NativeRamBlock::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 blo
       __atomic_fetch_add(&native_ram_block_reads,1,__ATOMIC_RELAXED);
       IOReturn early=done==bytes?kIOReturnSuccess:kIOReturnIOError;
       if(early)__atomic_fetch_add(&native_ram_block_failures,1,__ATOMIC_RELAXED);
-      accountUnlock(lockedAt);
+      accountUnlock(lockedAt, directionOut);
       completion->action(completion->target,completion->parameter,early,done);
       return kIOReturnSuccess;
     }
-    accountUnlock(lockedAt);return kIOReturnNotReady;
+    accountUnlock(lockedAt, directionOut);return kIOReturnNotReady;
   }
   if(sparse.pages||isBig){
     struct Operations {
@@ -466,7 +500,7 @@ IOReturn NativeRamBlock::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 blo
         // Yield the lock, then revalidate what another request may have
         // changed: stop() can take the volume offline, and another failed
         // write latches writes closed.
-        accountUnlock(lockedAt);
+        accountUnlock(lockedAt, directionOut);
         // Fair handoff: a writer re-took the lock immediately between page
         // commits and could starve a woken reader for seconds. When readers
         // are queued, give one scheduling tick to the gate before re-taking
@@ -477,7 +511,10 @@ IOReturn NativeRamBlock::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 blo
           IOSleep(1);
         }
         uint64_t waitBegin=mach_absolute_time();
+        uint64_t relockHandoffs=0u;
         if (!write) {
+          relockHandoffs = __atomic_load_n(&native_ram_block_gate_handoffs,
+              __ATOMIC_RELAXED);
           __atomic_fetch_add(&native_ram_block_read_waiters, 1u,
               __ATOMIC_RELAXED);
         }
@@ -485,6 +522,7 @@ IOReturn NativeRamBlock::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 blo
         if (!write) {
           __atomic_fetch_sub(&native_ram_block_read_waiters, 1u,
               __ATOMIC_RELAXED);
+          accountReadWaitHandoffs(relockHandoffs);
         }
         absolutetime_to_nanoseconds(mach_absolute_time()-waitBegin,&lockWait);
         __atomic_fetch_add(&native_ram_block_lock_wait_ns,lockWait,__ATOMIC_RELAXED);
@@ -521,7 +559,7 @@ IOReturn NativeRamBlock::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 blo
   }
   IOReturn status = actual == bytes ? kIOReturnSuccess : noMemory ? kIOReturnNoMemory : kIOReturnIOError;
   if (status) __atomic_fetch_add(&native_ram_block_failures, 1, __ATOMIC_RELAXED);
-  accountUnlock(lockedAt);
+  accountUnlock(lockedAt, directionOut);
   completion->action(completion->target, completion->parameter, status, actual);
   return kIOReturnSuccess;
 }
