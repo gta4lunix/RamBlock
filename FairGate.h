@@ -12,7 +12,7 @@
 // writes. A function-pointer ops table keeps this non-templated for the
 // clang-24 kernel build; the host tests and the kernel run the same class.
 
-#include <cstdint>
+#include <stdint.h>
 
 struct FairGateOps {
   void *ctx;
