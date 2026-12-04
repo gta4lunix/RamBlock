@@ -14,6 +14,7 @@
 #include <machine/machine_routines.h>
 #include <vm/vm_kern.h>
 #include <kern/clock.h>
+#include <kern/thread.h>
 #include <pexpert/pexpert.h>
 #include "SparseDisk.h"
 #include "PersistOverlay.h"
@@ -120,36 +121,47 @@ accountReadWaitHandoffs(uint64_t before)
   }
 }
 
-// q4: a write may not take the gate while readers are queued. The writer
-// waits outside the gate until every queued reader has acquired (count drops
-// to zero), bounded so a continuous read stream cannot starve writes. This
-// covers both write acquisition points: request entry and the per-page relock.
-static void
-gateWriterWaitForReaders(void)
-{
-  uint32_t waited = 0u;
-
-  if (__atomic_load_n(&native_ram_block_read_waiters,
-      __ATOMIC_RELAXED) == 0u) {
-    return;
+class NativeRamBlock : public IOBlockStorageDevice {
+  OSDeclareDefaultStructors(NativeRamBlock)
+  IOLock *gate = nullptr;
+  IOLock *admission = nullptr;
+  void accountReadAcquire(void) {
+    if (__atomic_fetch_sub(&native_ram_block_read_waiters, 1u,
+        __ATOMIC_RELAXED) == 1u) {
+      IOLockLock(admission);
+      IOLockWakeup(admission, &native_ram_block_read_waiters, false);
+      IOLockUnlock(admission);
+    }
   }
-  __atomic_fetch_add(&native_ram_block_writer_deferrals, 1u,
-      __ATOMIC_RELAXED);
-  while (waited < 8u) {
-    IOSleep(1);
-    waited++;
+  void gateWriterWaitForReaders(void) {
+    AbsoluteTime deadline;
+
     if (__atomic_load_n(&native_ram_block_read_waiters,
         __ATOMIC_RELAXED) == 0u) {
       return;
     }
+    __atomic_fetch_add(&native_ram_block_writer_deferrals, 1u,
+        __ATOMIC_RELAXED);
+    IOLockLock(admission);
+    if (__atomic_load_n(&native_ram_block_read_waiters,
+        __ATOMIC_RELAXED) != 0u) {
+      nanoseconds_to_absolutetime(50000000ull, &deadline);
+      deadline += mach_absolute_time();
+      while (__atomic_load_n(&native_ram_block_read_waiters,
+          __ATOMIC_RELAXED) != 0u) {
+        if (IOLockSleepDeadline(admission, &native_ram_block_read_waiters,
+            deadline, THREAD_UNINT) != THREAD_AWAKENED) {
+          break;
+        }
+      }
+      if (__atomic_load_n(&native_ram_block_read_waiters,
+          __ATOMIC_RELAXED) != 0u) {
+        __atomic_fetch_add(&native_ram_block_writer_deferral_timeouts, 1u,
+            __ATOMIC_RELAXED);
+      }
+    }
+    IOLockUnlock(admission);
   }
-  __atomic_fetch_add(&native_ram_block_writer_deferral_timeouts, 1u,
-      __ATOMIC_RELAXED);
-}
-
-class NativeRamBlock : public IOBlockStorageDevice {
-  OSDeclareDefaultStructors(NativeRamBlock)
-  IOLock *gate = nullptr;
   void accountUnlock(uint64_t locked, bool write) {
     uint64_t now = mach_absolute_time(), ns = 0;
     uint64_t prior;
@@ -387,7 +399,7 @@ bool NativeRamBlock::start(IOService *provider)
   if (!bytes || bytes > 0x80000000 || (physical & 4095) || (!packedInput && (bytes & 4095)) ||
       physical < gPhysBase || bytes > gPhysSize || physical - gPhysBase > gPhysSize - bytes) return false;
   memory = reinterpret_cast<uint8_t *>(ml_static_ptovirt(physical));
-  if (!memory || !(gate = IOLockAlloc())) return false;
+  if (!memory || !(gate = IOLockAlloc()) || !(admission = IOLockAlloc())) return false;
   uint64_t logical=bytes;
   if(packedInput){
     if(!ramPackedLayout(memory,bytes,&logical))return false;
@@ -452,7 +464,7 @@ IOReturn NativeRamBlock::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 blo
   }
   IOLockLock(gate);
   if (!directionOut) {
-    __atomic_fetch_sub(&native_ram_block_read_waiters, 1u, __ATOMIC_RELAXED);
+    accountReadAcquire();
     accountReadWaitHandoffs(readHandoffsBefore);
   }
   absolutetime_to_nanoseconds(mach_absolute_time() - lockBegin, &lockWait);
@@ -548,8 +560,7 @@ IOReturn NativeRamBlock::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 blo
         }
         IOLockLock(gate);
         if (!write) {
-          __atomic_fetch_sub(&native_ram_block_read_waiters, 1u,
-              __ATOMIC_RELAXED);
+          accountReadAcquire();
           accountReadWaitHandoffs(relockHandoffs);
         }
         absolutetime_to_nanoseconds(mach_absolute_time()-waitBegin,&lockWait);
@@ -608,6 +619,7 @@ void NativeRamBlock::free()
     if (big.page) IOFree(big.page, (big.capacity ? big.capacity : 1) * sizeof(uint8_t *));
     big = {}; isBig = false;
   }
+  if (admission) { IOLockFree(admission); admission = nullptr; }
   if (gate) { IOLockFree(gate); gate = nullptr; }
   if(sparse.pages){
     for(uint64_t i=0;i<sparse.bytes/4096;++i)if(sparse.pages[i])IOFree(sparse.pages[i],4096);
