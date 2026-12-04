@@ -46,6 +46,8 @@ volatile uint64_t native_ram_block_read_lock_hold_max_ns = 0;
 volatile uint64_t native_ram_block_write_lock_hold_max_ns = 0;
 volatile uint64_t native_ram_block_gate_handoffs = 0;
 volatile uint64_t native_ram_block_read_wait_handoffs_max = 0;
+volatile uint64_t native_ram_block_writer_deferrals = 0;
+volatile uint64_t native_ram_block_writer_deferral_timeouts = 0;
 volatile uint64_t native_ram_block_read_bytes = 0;
 volatile uint64_t native_ram_block_write_bytes = 0;
 uint8_t native_ram_block_seed_sha256[32];
@@ -116,6 +118,33 @@ accountReadWaitHandoffs(uint64_t before)
       &native_ram_block_read_wait_handoffs_max, &prior, delta, 0,
       __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
   }
+}
+
+// q4: a write may not take the gate while readers are queued. The writer
+// waits outside the gate until every queued reader has acquired (count drops
+// to zero), bounded so a continuous read stream cannot starve writes. This
+// covers both write acquisition points: request entry and the per-page relock.
+static void
+gateWriterWaitForReaders(void)
+{
+  uint32_t waited = 0u;
+
+  if (__atomic_load_n(&native_ram_block_read_waiters,
+      __ATOMIC_RELAXED) == 0u) {
+    return;
+  }
+  __atomic_fetch_add(&native_ram_block_writer_deferrals, 1u,
+      __ATOMIC_RELAXED);
+  while (waited < 8u) {
+    IOSleep(1);
+    waited++;
+    if (__atomic_load_n(&native_ram_block_read_waiters,
+        __ATOMIC_RELAXED) == 0u) {
+      return;
+    }
+  }
+  __atomic_fetch_add(&native_ram_block_writer_deferral_timeouts, 1u,
+      __ATOMIC_RELAXED);
 }
 
 class NativeRamBlock : public IOBlockStorageDevice {
@@ -411,6 +440,9 @@ IOReturn NativeRamBlock::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 blo
   if (!gate) return kIOReturnNotReady;
   const uint64_t bytes = count * 512;
   const bool directionOut = buffer->getDirection() == kIODirectionOut;
+  if (directionOut) {
+    gateWriterWaitForReaders();
+  }
   uint64_t lockBegin = mach_absolute_time(), lockWait = 0;
   uint64_t readHandoffsBefore = 0u;
   if (!directionOut) {
@@ -501,14 +533,10 @@ IOReturn NativeRamBlock::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 blo
         // changed: stop() can take the volume offline, and another failed
         // write latches writes closed.
         accountUnlock(lockedAt, directionOut);
-        // Fair handoff: a writer re-took the lock immediately between page
-        // commits and could starve a woken reader for seconds. When readers
-        // are queued, give one scheduling tick to the gate before re-taking
-        // it. Durability is unchanged; the reader and writer serialize on the
-        // same lock as before.
-        if (write && (__atomic_load_n(&native_ram_block_read_waiters,
-            __ATOMIC_RELAXED) != 0u)) {
-          IOSleep(1);
+        // q4: every write acquisition yields to queued readers, not only a
+        // single scheduling tick on the per-page relock.
+        if (write) {
+          gateWriterWaitForReaders();
         }
         uint64_t waitBegin=mach_absolute_time();
         uint64_t relockHandoffs=0u;
