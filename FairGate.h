@@ -105,6 +105,8 @@ public:
 
   uint32_t readerQueueMaxValue(void) const { return readerQueueMax; }
   uint32_t writerQueueMaxValue(void) const { return writerQueueMax; }
+  uint32_t readerWaitingValue(void) const { return readersWaiting; }
+  uint32_t writerWaitingValue(void) const { return writersWaiting; }
   uint64_t lostWakeupCount(void) const { return lostWakeups; }
   uint32_t readerStreakHitCount(void) const { return readerStreakHits; }
 

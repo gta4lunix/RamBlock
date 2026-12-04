@@ -6,6 +6,9 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
+#include <fstream>
+#include <iterator>
+#include <string>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -207,11 +210,113 @@ static void continuousReaders(void) {
       gate.readerStreakHitCount());
 }
 
+static void noBarging(void) {
+  HostCtx ctx;
+  Gate gate;
+  gate.init(hostOps(ctx));
+  std::atomic<bool> writerHeld{false}, readerQueued{false};
+  std::atomic<uint64_t> order{0}, writerOrder{0}, readerOrder{0};
+
+  gate.acquire(true);                 // main holds the gate
+  std::thread writer([&] {
+    gate.acquire(true);
+    writerHeld = true;
+    while (!readerQueued.load()) std::this_thread::yield();
+    writerOrder = order.fetch_add(1) + 1;
+    gate.release(true);
+  });
+  while (gate.writerWaitingValue() == 0) std::this_thread::yield();
+  gate.release(true);                 // hand off to the writer
+  while (!writerHeld.load()) std::this_thread::yield();
+  // The writer holds the gate; a reader arriving after the pending grant must
+  // not run before it.
+  std::thread reader([&] {
+    gate.acquire(false);
+    readerOrder = order.fetch_add(1) + 1;
+    gate.release(false);
+  });
+  while (gate.readerWaitingValue() == 0) std::this_thread::yield();
+  readerQueued = true;
+  writer.join();
+  reader.join();
+  assert(writerOrder.load() == 1);
+  assert(readerOrder.load() == 2);
+  assert(gate.lostWakeupCount() == 0);
+  printf("PASS: no barging across classes (writer %llu, reader %llu)\n",
+      (unsigned long long) writerOrder.load(),
+      (unsigned long long) readerOrder.load());
+}
+
+static void queuedThroughStop(void) {
+  HostCtx ctx;
+  Gate gate;
+  gate.init(hostOps(ctx));
+  std::atomic<bool> online{true};
+  std::atomic<int> seenOffline{0};
+  std::atomic<int> done{0};
+  gate.acquire(true);
+  std::vector<std::thread> waiters;
+  for (int i = 0; i < 6; ++i) {
+    waiters.emplace_back([&, i] {
+      gate.acquire((i & 1) != 0);
+      if (!online.load()) ++seenOffline;   // RamBlock's online/stop check
+      gate.release((i & 1) != 0);
+      ++done;
+    });
+  }
+  while (gate.readerWaitingValue() + gate.writerWaitingValue() < 6) {
+    std::this_thread::yield();
+  }
+  online = false;                    // stop() clears the flag under the gate
+  gate.release(true);
+  for (auto &t : waiters) t.join();
+  assert(done.load() == 6);
+  assert(seenOffline.load() == 6);
+  assert(gate.lostWakeupCount() == 0);
+  printf("PASS: queued waiters complete after offline (seen=%d)\n",
+      seenOffline.load());
+}
+
+static void sourceGate(void) {
+  std::string here = __FILE__;
+  const size_t slash = here.rfind('/');
+  if (slash != std::string::npos) here.resize(slash);
+  const std::string path = here + "/../NativeRamBlock.cpp";
+  std::ifstream in(path);
+  assert(in.good());
+  std::string text((std::istreambuf_iterator<char>(in)),
+      std::istreambuf_iterator<char>());
+  assert(text.find("IOLockLock(gate)") == std::string::npos);
+  assert(text.find("IOLockUnlock(gate)") == std::string::npos);
+  printf("PASS: no raw gate acquisition outside FairGate\n");
+}
+
+static void watchdog(void) {
+  std::thread([] {
+    std::this_thread::sleep_for(std::chrono::seconds(120));
+    fputs("FAIL: watchdog expired\n", stderr);
+    std::abort();
+  }).detach();
+}
+
 int main() {
+  setvbuf(stdout, nullptr, _IONBF, 0);
+  watchdog();
+  puts("RUN: policy");
   policy();
+  puts("RUN: noBarging");
+  noBarging();
+  puts("RUN: queuedThroughStop");
+  queuedThroughStop();
+  puts("RUN: sourceGate");
+  sourceGate();
+  puts("RUN: handoff");
   handoff();
+  puts("RUN: writerUnderReaderStream");
   writerUnderReaderStream();
+  puts("RUN: continuousReaders");
   continuousReaders();
+  puts("RUN: stress");
   stress();
   puts("PASS: FairGate");
   return 0;

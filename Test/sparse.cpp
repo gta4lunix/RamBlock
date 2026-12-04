@@ -21,7 +21,7 @@ int main(){
   if(which==0)bad[0]=0;
   if(which==1)put32(bad,8,2);
   if(which==2)put32(bad,12,16384);
-  if(which==3)put64(bad,16,0x80001000);
+  if(which==3)put64(bad,16,0x10000001000ULL);  // above the 1 TiB seed limit
   if(which==4)put64(bad,24,65537);
   if(which==5)put64(bad,32,1);
   if(which==6)put64(bad,40,0);
